@@ -457,7 +457,7 @@ def test_redraw_a_whole_file_from_the_queue(client, done, tmp_path):
     assert item["state"] == "done" and item["redraw"] and not item["redo"]
 
 
-def test_redraw_starts_the_checks_over(load, tmp_path, monkeypatch):
+def test_redraw_starts_the_lettering_checks_over(load, tmp_path, monkeypatch):
     T = load(SCANTRADARR_NO_LOGIN="1").T
     source, output = tmp_path / "c" / "A Ch. 1.cbz", tmp_path / "A Ch. 1 [FR].cbz"
     cbz(source)
@@ -480,7 +480,8 @@ def test_redraw_starts_the_checks_over(load, tmp_path, monkeypatch):
     with T.DB.reading() as run:
         checks = sorted(tuple(r) for r in run("SELECT file, block, kind, fine FROM checks"))
     assert drawn == ["0-1", "1-1"]
-    assert checks == [("A Ch. 1", "1-1", "fit", 0), ("A Ch. 1", "1-1", "missing", 0), ("other", "0-1", "fit", 1)]
+    assert checks == [("A Ch. 1", "0-1", "glossary", 1), ("A Ch. 1", "1-1", "fit", 0), ("A Ch. 1", "1-1", "missing", 0),
+                      ("other", "0-1", "fit", 1)]
 
 
 def test_failed_redraw_changes_nothing(client, done, tmp_path):

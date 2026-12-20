@@ -1234,7 +1234,7 @@ def translate_chapter(path, output, model, net, lang, redo=False, series=None):
 
 def redraw(path, output, names, net, lang):
     """Letter pages of a finished file again: some after a correction, or all of them (names=None) with what
-    is saved. Claude is not asked. A whole file starts its checks over: what was marked as fine comes back."""
+    is saved. Claude is not asked. A whole file has its lettering checks started over, not its glossary ones."""
     chapter, everything = Chapter(path), names is None
     names, total = chapter.names if everything else names, len(chapter.names)
     unknown = [n for n in names if n not in chapter.names]
@@ -1282,9 +1282,10 @@ def write(chapter, output, source, names, net, lang, tick, reset=False):
     finally:
         partial.unlink(missing_ok=True)
     with DB.writing() as run:
-        if reset:  # "missing" is only recorded when translating, and such a line is still in English: keep it, not as fine
-            run("DELETE FROM checks WHERE file = ? AND language = ? AND kind <> 'missing'", (chapter.path.stem, lang))
-            run("UPDATE checks SET fine = 0 WHERE file = ? AND language = ?", (chapter.path.stem, lang))
+        if reset:  # glossary ones stay: they are about the words, which don't change
+            run("DELETE FROM checks WHERE file = ? AND language = ? AND kind = 'fit'", (chapter.path.stem, lang))
+            # only recorded when translating, and such a line is still in English: keep it, not as fine
+            run("UPDATE checks SET fine = 0 WHERE file = ? AND language = ? AND kind = 'missing'", (chapter.path.stem, lang))
         drawn = {b["id"] for name in names for b in analysis.get(name, [])} - set(tight)
         run.many("DELETE FROM checks WHERE file = ? AND language = ? AND kind = 'fit' AND block = ?",
                  [(chapter.path.stem, lang, key) for key in sorted(drawn)])
@@ -1309,7 +1310,7 @@ def main():
     parser.add_argument("--redo", action="store_true",
                         help="ignore the saved reading and translation, and the check for files already in that language")
     parser.add_argument("--redraw", action="store_true",
-                        help="only letter a finished file again, with the saved translation, and start its checks over")
+                        help="only letter a finished file again, with the saved translation, and find again what does not fit")
     parser.add_argument("--series", help="whose glossary to use (default: the series named in the file)")
     parser.add_argument("--pages", nargs="+", metavar="PAGE", help="only letter these pages again (one chapter)")
     args = parser.parse_args()

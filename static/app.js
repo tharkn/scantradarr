@@ -237,7 +237,7 @@ async function seriesScreen(name) {
   });
   const again = (files) => (event) => confirm(`Translate ${count(files.length, "file")} from scratch, even if already in ${languageName(series.language)}? This replaces your corrections and uses your Claude plan.`) && add(files, true)(event);
 
-  const redrawn = (files) => (event) => confirm(`Draw the pages of ${files.length === 1 ? files[0].label : count(files.length, "file")} again? The translation and your corrections are kept, Claude is not used, and their To check lines start over.`) && add(files, false, true)(event);
+  const redrawn = (files) => (event) => confirm(`Draw the pages of ${files.length === 1 ? files[0].label : count(files.length, "file")} again? The translation and your corrections are kept, Claude is not used, and lines that don't fit are checked again. Glossary checks stay as they are.`) && add(files, false, true)(event);
 
   function pick(files, index, shift) {
     const on = !picked.has(files[index].path), from = shift && last !== null && last.group === files[0].volume ? last.index : index;
