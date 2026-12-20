@@ -324,6 +324,47 @@ def test_cancel_running(client, tmp_path):
     assert process.poll() is not None and state(client, "A/slow.cbz") is None
 
 
+def running(client):
+    return [i["path"] for i in client.get("/api/queue").json()["items"] if i["state"] == "running"]
+
+
+def test_one_file_at_a_time_unless_settings_says_more(client, tmp_path):
+    for name in ("slow1", "slow2", "slow3"):
+        cbz(tmp_path / f"lib/A/{name}.cbz")
+    paths = [f"A/{n}.cbz" for n in ("slow1", "slow2", "slow3")]
+    client.post("/api/queue", json={"paths": paths})
+    until(lambda: running(client))
+    time.sleep(0.3)
+    assert running(client) == [paths[0]], "one by default"
+    body = {"library": str(tmp_path / "lib"), "out": str(tmp_path / "out"), "language": "fr"}
+    assert client.put("/api/settings", json={**body, "parallel": 5}).status_code == 422
+    assert client.put("/api/settings", json={**body, "parallel": 2}).json()["parallel"] == 2
+    until(lambda: len(running(client)) == 2)
+    time.sleep(0.3)
+    assert running(client) == paths[:2], "two at once, the third waits"
+    assert "parallel: 2" in client.web.CONFIG.read_text()
+    processes = list(client.web.queue.processes.values())
+    item = next(i for i in client.get("/api/queue").json()["items"] if i["path"] == paths[0])
+    client.delete(f"/api/queue/{item['id']}")  # cancels only that one
+    until(lambda: running(client) == paths[1:])
+    assert processes[0].poll() is not None and processes[1].poll() is None
+    for i in client.get("/api/queue").json()["items"]:
+        client.delete(f"/api/queue/{i['id']}")
+    until(lambda: not client.web.queue.processes)
+
+
+def test_parallel_setting_is_checked(tmp_path):
+    path = tmp_path / "config.yaml"
+    for text in ("parallel: 0", "parallel: 5", "parallel: two", "parallel: true"):
+        path.write_text(text)
+        with pytest.raises(config.ConfigError, match="parallel must be a number from 1 to 4"):
+            config.read(path)
+    path.write_text("# mine\nlanguage: fr\n")
+    assert config.parallel(path) == 1
+    config.set_parallel(path, 3)
+    assert config.parallel(path) == 3 and "# mine" in path.read_text()
+
+
 def test_restart_keeps_the_queue(load, tmp_path):
     cbz(tmp_path / "lib/A/slow.cbz")
     web = load(SCANTRADARR_NO_LOGIN="1")
@@ -366,6 +407,20 @@ def test_period(load):
     assert [web.night(at(t)) for t in ("00:59", "01:00", "06:59", "07:00")] == [None, "2030-01-05", "2030-01-05", None]
     web.AUTOMATIC = {**ALWAYS, "from": "22:00", "until": "06:00"}
     assert [web.night(at(t)) for t in ("21:59", "22:00", "05:59", "06:00")] == [None, "2030-01-05", "2030-01-04", None]
+
+
+def test_schedule_counts_files_that_run_together(scheduled, tmp_path):
+    for name in ("B/slow1", "C/slow2", "D/slow3"):
+        cbz(tmp_path / f"lib/{name}.cbz")
+    c = scheduled
+    c.web.PARALLEL = 3
+    c.put("/api/automatic", json={**ALWAYS, "files": 2})
+    until(lambda: len(c.get("/api/queue").json()["items"]) == 2)
+    time.sleep(0.5)
+    items = c.get("/api/queue").json()["items"]
+    assert len(items) == 2 and len({i["path"] for i in items}) == 2, "never more than the schedule allows, never twice the same file"
+    for i in items:
+        c.delete(f"/api/queue/{i['id']}")
 
 
 def test_schedule_stops_at_its_limit(scheduled, load, tmp_path):
@@ -462,6 +517,19 @@ def test_redraw_a_whole_file_from_the_queue(client, done, tmp_path):
             break
         time.sleep(0.05)
     assert item["state"] == "done" and item["redraw"] and not item["redo"]
+
+
+def test_redraw_does_not_wait_for_translations(client, done, tmp_path):
+    cbz(tmp_path / "lib/A/slow.cbz")
+    cbz(tmp_path / "lib/A/slow2.cbz")
+    client.post("/api/queue", json={"paths": ["A/slow.cbz", "A/slow2.cbz"]})
+    until(lambda: running(client))
+    assert client.post("/api/queue", json={"paths": [done], "redraw": True}).status_code == 200
+    until(lambda: state(client, done) == "done")
+    assert running(client) == ["A/slow.cbz"], "the only translation slot was busy, and the second translation still waits"
+    for i in client.get("/api/queue").json()["items"]:
+        client.delete(f"/api/queue/{i['id']}")
+    until(lambda: not client.web.queue.processes)
 
 
 def test_redraw_starts_the_lettering_checks_over(load, tmp_path, monkeypatch):

@@ -55,6 +55,7 @@ try:
     SERIES_LANGUAGE = {name: v["language"] for name, v in own.items() if "language" in v}  # those that don't follow LANGUAGE
     SERIES_AUTOMATIC = {name: v["automatic"] for name, v in own.items() if "automatic" in v}
     AUTOMATIC = config.automatic(CONFIG)
+    PARALLEL = config.parallel(CONFIG)
     os.environ.pop("SCANTRADARR_DATABASE", None)
     T.DB.open()
     os.environ["SCANTRADARR_DATABASE"] = json.dumps(T.DB.server)  # for translate.py
@@ -84,6 +85,7 @@ RETRY_MINUTES = 30  # after the Claude plan's limit was hit
 
 
 SETTLED_SECONDS = 600  # a library file that changed more recently may still be being copied
+DRAWERS = 1  # files that are drawn again at the same time, besides the translations
 LOOK_SECONDS = 600     # how long to wait before looking again for files to translate automatically
 
 
@@ -209,13 +211,15 @@ def cover(series):
 # -------------------------------------------------------------------- queue
 
 class Queue:
-    """One translation at a time, in a separate process: it frees the graphics
-    memory when it ends, and can be cancelled. Saved in the database at every change."""
+    """Each translation is a separate process: it frees the graphics memory when it ends, and can be cancelled. One at a
+    time unless Settings says more (PARALLEL). Saved in the database at every change."""
 
     def __init__(self):
         self.lock = threading.RLock()
         self.wake = threading.Condition(self.lock)
-        self.process = None
+        self.processes = {}  # item id -> its process, while it runs
+        self.claimed = {}  # id -> is it a redraw, for the items a worker has taken
+        self.looking = False  # a worker is choosing a file for the schedule
         self.closing = False
         self.look_after = 0  # when to look again for files to translate automatically
         self.load()
@@ -249,16 +253,27 @@ class Queue:
                     texts = dict(run("SELECT block, text FROM lines WHERE file = ? AND language = ?", (file, lang)))
                     T.flag(run, file, lang, "fit", {key: texts[key] for key in keys if key in texts})
 
+    @property
+    def process(self):
+        return next(iter(self.processes.values()), None)
+
     def start(self):
-        self.thread = threading.Thread(target=self.run, daemon=True)
-        self.thread.start()
+        # always as many workers as the most Settings allows, and one more for drawing: those not needed just wait
+        self.threads = [threading.Thread(target=self.run, daemon=True) for _ in range(config.PARALLEL_MAX + DRAWERS)]
+        for thread in self.threads:
+            thread.start()
+
+    def alive(self):
+        return all(thread.is_alive() for thread in self.threads)
 
     def stop(self):
         with self.wake:
             self.closing = True
             self.kill()
             self.wake.notify_all()
-        self.thread.join(timeout=15)
+        end = time.monotonic() + 15
+        for thread in self.threads:
+            thread.join(timeout=max(0, end - time.monotonic()))
 
     def save(self):
         """Write the items that changed. If the database is away, the queue goes on in memory and the next save catches up."""
@@ -322,7 +337,7 @@ class Queue:
             if item.get("automatic") and item["state"] in ("waiting", "running"):
                 self.tonight["stopped"].append(item["path"])  # or it would come back at once
             if item["state"] == "running":
-                self.kill()
+                self.kill(key)
             self.save()
 
     def pause(self, message, minutes=None):
@@ -334,12 +349,14 @@ class Queue:
             self.save()
             self.wake.notify_all()
 
-    def kill(self):
-        if self.process and self.process.poll() is None:
-            try:
-                os.killpg(self.process.pid, signal.SIGTERM)  # claude runs in the same group
-            except ProcessLookupError:
-                pass
+    def kill(self, key=None):
+        """Stop one running file, or all of them."""
+        for found, process in list(self.processes.items()):
+            if key in (None, found) and process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)  # claude runs in the same group
+                except ProcessLookupError:
+                    pass
 
     def next(self):
         """Wait for something to do: what you asked for first, then what the schedule allows."""
@@ -356,21 +373,33 @@ class Queue:
                     else:
                         wait = min(left, wait or left)
                 self.drop_late()
-                waiting = [i for i in self.items if i["state"] == "waiting"  # drawing again doesn't need Claude
-                           and (not self.paused or i.get("redraw"))]
+                # drawing again has a worker of its own, and doesn't need Claude: it goes on while translations fill all theirs
+                drawing = sum(self.claimed.values())
+                room = len(self.claimed) - drawing < PARALLEL
+                waiting = [i for i in self.items if i["state"] == "waiting" and i["id"] not in self.claimed
+                           and (drawing < DRAWERS if i.get("redraw") else room and not self.paused)]
                 if waiting:
-                    return min(waiting, key=lambda i: i.get("automatic", False))
-                if self.paused or not self.automatic_left() or time.time() < self.look_after:
+                    item = min(waiting, key=lambda i: i.get("automatic", False))
+                    self.claimed[item["id"]] = bool(item.get("redraw"))
+                    return item
+                if not room or self.paused or not self.automatic_left() or time.time() < self.look_after:
                     self.wake.wait(wait)
                     continue
-                skip = {i["path"] for i in self.items if i["state"] == "failed"} | set(self.tonight["stopped"])
+                if self.looking:  # one worker at a time chooses, or they would add the same files twice
+                    self.wake.wait(wait)
+                    continue
+                self.looking = True
+                skip = {i["path"] for i in self.items if i["state"] in ("failed", "waiting", "running")} | set(self.tonight["stopped"])
                 turn = self.tonight["series"]
             try:
                 path = next_automatic(skip, turn)  # reads the disk: without the lock, so that the app still answers
             except OSError as error:  # a file that has just gone, or a disk that is away
                 print(f"Automatic translation: {error}", file=sys.stderr, flush=True)
                 path = None
+            finally:
+                self.looking = False
             with self.wake:
+                self.wake.notify_all()
                 if path and self.automatic_left() and not self.closing:
                     self.tonight["series"] = Path(path).parent.name
                     self.add([path], automatic=True)
@@ -387,7 +416,8 @@ class Queue:
         now = night()
         if now and now != self.tonight["night"]:
             self.tonight = {"night": now, "done": 0, "stopped": [], "series": self.tonight["series"]}
-        return max(0, AUTOMATIC["files"] - self.tonight["done"]) if now else 0
+        busy = sum(1 for i in self.items if i.get("automatic") and i["state"] in ("waiting", "running"))  # they will count
+        return max(0, AUTOMATIC["files"] - self.tonight["done"] - busy) if now else 0
 
     def count_automatic(self, item):
         if item.get("automatic"):
@@ -409,6 +439,10 @@ class Queue:
                     metrics.count("files_total", language=item["language"], result="failed")
                     self.count_automatic(item)
                     self.save()
+            finally:
+                with self.wake:
+                    self.claimed.pop(item["id"], None)
+                    self.wake.notify_all()  # a worker may take the next file
 
     def translate(self, item):
         source, target = LIBRARY / item["path"], translated(item["path"], item["language"])
@@ -426,9 +460,11 @@ class Queue:
             if item not in self.items or self.closing:
                 return
             item.update(state="running", stage="read", done=0, total=0, message="", log=[], started=time.time())
-            self.process = process = subprocess.Popen(
+            self.processes[item["id"]] = process = subprocess.Popen(
                 command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-                env={**os.environ, "SCANTRADARR_PROGRESS": "1", "PYTHONUNBUFFERED": "1"}, start_new_session=True)
+                env={**os.environ, "SCANTRADARR_PROGRESS": "1", "PYTHONUNBUFFERED": "1",
+                     **({"SCANTRADARR_CPU": "1"} if redraw and self.processes else {})},  # the graphics memory is in use
+                start_new_session=True)
             self.save()
         since = time.monotonic()
         for line in process.stdout:
@@ -447,7 +483,7 @@ class Queue:
                     item["log"] = (item["log"] + [line])[-200:]
         code = process.wait()
         with self.lock:
-            self.process = None
+            self.processes.pop(item["id"], None)
             self.spent(item, since)
             if self.closing:
                 item["state"] = "waiting"
@@ -739,7 +775,7 @@ def settings():
     return {"library": str(LIBRARY), "out": str(OUT), "library_missing": not LIBRARY.is_dir(),
             "out_missing": not language_folder(LANGUAGE).is_dir(), "warning": link_problem(),
             "language": LANGUAGE, "languages": WANTED, "models": MODELS_URL, "config": str(CONFIG), "automatic": AUTOMATIC,
-            "database": T.DB.where, "password_from_environment": bool(db.password_from_environment()),
+            "parallel": PARALLEL, "parallel_max": config.PARALLEL_MAX, "database": T.DB.where, "password_from_environment": bool(db.password_from_environment()),
             "postgres": T.DB.server and {**{k: v for k, v in T.DB.server.items() if k != "password"},
                                          "has_password": bool(T.DB.server["password"])}}
 
@@ -952,7 +988,7 @@ def database_problem(request, error):
 
 @app.get("/healthz")
 def healthz():
-    if not queue.thread.is_alive():
+    if not queue.alive():
         raise HTTPException(503, "The queue has stopped.")
     return {"ok": True}
 
@@ -1012,8 +1048,8 @@ def get_settings():
 
 @app.put("/api/settings")
 def put_settings(library: str = Body(), out: str = Body(), language: str = Body(),
-                 models: str | None = Body(None), languages: list[str] | None = Body(None)):
-    global LANGUAGE, MODELS_URL, WANTED
+                 models: str | None = Body(None), languages: list[str] | None = Body(None), parallel: int | None = Body(None)):
+    global LANGUAGE, MODELS_URL, WANTED, PARALLEL
     with config_lock:
         check_config()
         known_language(language)
@@ -1027,10 +1063,19 @@ def put_settings(library: str = Body(), out: str = Body(), language: str = Body(
             raise HTTPException(422, "The default language must be one of the checked ones.")
         languages = list(dict.fromkeys([language, *languages]))
         address = MODELS_URL if models is None else check_models(models)
+        if parallel is not None and not 1 <= parallel <= config.PARALLEL_MAX:
+            raise HTTPException(422, f"Files at the same time: choose a number from 1 to {config.PARALLEL_MAX}.")
         change_folders(library, out, language)
         LANGUAGE, MODELS_URL, WANTED = language, address, languages
         os.environ["SCANTRADARR_MODELS_URL"] = address
         save_settings()
+        if parallel is not None and parallel != PARALLEL:
+            try:
+                config.set_parallel(CONFIG, parallel)
+            except (config.ConfigError, OSError) as error:
+                raise HTTPException(500, f"The change could not be written to {CONFIG} ({error}). It is lost when the app restarts.")
+            PARALLEL = parallel
+            queue.look_again()
     return settings()
 
 

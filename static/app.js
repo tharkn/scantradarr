@@ -749,6 +749,7 @@ async function settingsScreen(page) {
   const example = h("p.hint");
   const models = h("input", { id: "models", type: "text", inputmode: "url", spellcheck: "false", autocomplete: "off", oninput: () => update() });
   models.value = saved.models;
+  const parallel = h("select", { id: "parallel", onchange: () => update() }, Array.from({ length: saved.parallel_max }, (_, n) => h("option", { value: n + 1, selected: n + 1 === saved.parallel }, String(n + 1))));
   const warning = h("div.notice", {}, h("p")), save = h("button.btn.primary", { type: "submit" }, "Save settings"), language = h("select", { id: "default-language", onchange: () => update() });
   // every language there is: the supported ones first, then those that are not supported yet
   const known = [...Object.entries(langs.languages).map(([code, l]) => [code, l.name, true]), ...Object.entries(langs.planned).map(([code, name]) => [code, name, false])];
@@ -758,7 +759,7 @@ async function settingsScreen(page) {
   });
   const checked = () => boxes.filter((b) => b.box.checked).map((b) => b.code);
   const same = (a, b) => a.length === b.length && a.every((v) => b.includes(v));
-  const changed = () => library.input.value !== saved.library || out.input.value !== saved.out || language.value !== saved.language || models.value !== saved.models || !same(checked(), saved.languages);
+  const changed = () => library.input.value !== saved.library || out.input.value !== saved.out || language.value !== saved.language || models.value !== saved.models || Number(parallel.value) !== saved.parallel || !same(checked(), saved.languages);
   function update() {
     const kept = language.value || saved.language, works = boxes.filter((b) => b.works && b.box.checked);
     for (const b of works) b.box.disabled = works.length === 1; // at least one that is supported
@@ -771,7 +772,7 @@ async function settingsScreen(page) {
     warning.firstChild.textContent = saved.warning ?? "";
   }
   screen("Settings", [], settingsTabs(page), h("form.narrow", { onsubmit: (event) => { event.preventDefault(); attempt(async () => {
-    saved = await api("/api/settings", "PUT", { library: library.input.value, out: out.input.value, language: language.value, models: models.value, languages: checked() });
+    saved = await api("/api/settings", "PUT", { library: library.input.value, out: out.input.value, language: language.value, models: models.value, languages: checked(), parallel: Number(parallel.value) });
     langs = await api("/api/languages");
     library.input.value = saved.library; out.input.value = saved.out; models.value = saved.models;
     update(); toast("Settings saved");
@@ -785,6 +786,8 @@ async function settingsScreen(page) {
         h("p.hint", {}, "The language of every series, unless one has its own, chosen on its page."))),
     h("section.card", {}, h("h2", {}, "Models"), h("div.setting", {}, h("label", { for: "models" }, "Models address"), h("div.tools", {}, models),
       h("p.hint", {}, "The models that find, read and erase the text are downloaded from here the first time they are needed, about 320 MB in all. No account is needed. The app refuses any file that isn't the one it expects."))),
+    h("section.card", {}, h("h2", {}, "Queue"), h("div.setting", {}, h("label", { for: "parallel" }, "Files at the same time"), h("div.tools", {}, parallel),
+      h("p.hint", {}, "How many files are translated together. Each one uses your Claude plan and the graphics memory, so more files at once reach the plan limit sooner. Start with 1."))),
     h("p.hint", {}, `These settings are also in ${saved.config}. After editing that file by hand, restart the app.`), save));
   dirty = changed;
   update();
@@ -814,6 +817,7 @@ document.addEventListener("keydown", (event) => { if (event.key === "Escape" && 
 function navigate(to) {
   if (to !== location.pathname) history.pushState(null, "", to);
   route();
+  countBoth();
 }
 let current = location.pathname;
 async function route(again = false) {
@@ -855,8 +859,13 @@ for (const name of ["library", "check", "settings"]) document.querySelector(`nav
 menu.prepend(icon("activity"));
 menu.append(icon("next"));
 if (location.hash.startsWith("#/")) history.replaceState(null, "", location.hash.slice(1)), (current = "");
-api("/api/queue").then(showCount).catch(() => {});
+// The two badges of the sidebar, whatever screen is open: after each page change, when the window comes back, and every few seconds.
+const countQueue = () => api("/api/queue").then(showCount);
 const countChecks = () => api("/api/attention").then(showChecks);
-countChecks().catch(() => {});
-every(60, countChecks);
+const countBoth = () => Promise.allSettled([countQueue(), countChecks()]);
+countBoth();
+every(5, countQueue);
+every(10, countChecks);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) countBoth(); });
+addEventListener("popstate", countBoth);
 route();

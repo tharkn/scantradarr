@@ -16,6 +16,7 @@ LISTS = ("languages",)
 POSTGRES = {"host": None, "port": 5432, "database": "scantradarr", "user": "scantradarr", "password": None}
 AUTOMATIC = {"enabled": False, "from": "01:00", "until": "07:00", "files": 10, "series": "chosen"}
 SERIES = ("language", "automatic")
+PARALLEL_MAX = 4  # files translated at the same time, at most
 TEMPLATE = """\
 # Settings of Scantradarr. They can also be changed in the app, which then updates this file.
 # After editing it by hand, restart the app.
@@ -47,6 +48,10 @@ models_url:
 #   database: scantradarr
 #   user: scantradarr
 #   password: "secret"
+
+# How many files are translated at the same time, from 1 to 4. Each one uses the Claude plan and the graphics memory, so more
+# files at once means the plan limit comes sooner.
+# parallel: 1
 
 # Translate by itself, every day between two times, up to a number of files a day. Files already in the right language don't
 # count. series: "chosen" for those with automatic: true below, or "all" for every series except those with automatic: false.
@@ -102,14 +107,33 @@ def read(path):
             check_automatic(path, value)
         elif key == "postgres":
             check_postgres(path, value)
+        elif key == "parallel":
+            check_parallel(path, value)
         elif key in LISTS:
             if value is not None and not (isinstance(value, list) and all(isinstance(v, str) for v in value)):
                 raise ConfigError(f"{path}: {key} is a list, one item per line after a dash, as - fr")
         elif key not in TEXTS:
-            raise ConfigError(f"{path}: unknown setting {key}. Settings: {', '.join(TEXTS + LISTS)}, postgres, automatic, series.")
+            raise ConfigError(f"{path}: unknown setting {key}. Settings: {', '.join(TEXTS + LISTS)}, parallel, postgres, automatic, series.")
         elif value is not None and not isinstance(value, str):
             raise ConfigError(f"{path}: {key} must be text. Put it between quotes.")
     return data
+
+
+def check_parallel(path, value):
+    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= PARALLEL_MAX:
+        raise ConfigError(f"{path}: parallel must be a number from 1 to {PARALLEL_MAX}.")
+
+
+def parallel(path):
+    return read(path).get("parallel") or 1
+
+
+def set_parallel(path, number):
+    check_parallel(path, number)
+    data = read(path)
+    if data.get("parallel", 1) != number:
+        data["parallel"] = number
+        write(path, data)
 
 
 def check_postgres(path, value):
