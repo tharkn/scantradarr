@@ -43,6 +43,8 @@ def report(name, value=1, **labels):
     """From translate.py to the web app, which calls count()."""
     if os.environ.get("SCANTRADARR_PROGRESS"):
         print("@@" + json.dumps({"count": [name, value, labels]}) + "\n", end="", flush=True)
+    else:  # the web app itself asked Claude
+        count(name, value, **labels)
 
 
 def prepare(languages):

@@ -83,6 +83,9 @@ This page lists what needs your eyes, with a count in the menu:
 **Allow smaller lettering**, down to 8 px instead of 13, and **Text direction**, to letter it vertically like text
 that was vertical in the original. **It's fine** takes it off the list, until its text or its glossary term changes.
 
+In Review, a line that differs from the glossary can also be asked again: write a note if you like ("Ten is the number
+here") and choose **Translate again**. Claude's answer fills the text, and is only used when you save. It uses your plan.
+
 ## Glossaries
 
 One per series folder and per language, edited on the series page.

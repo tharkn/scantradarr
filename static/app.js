@@ -490,6 +490,23 @@ async function reviewScreen(path, number, asked) {
     }
   }
 
+  /* A line that differs from the glossary can be asked again, with a note. The answer only fills the field. */
+  function again(line, field, changed) {
+    const note = h("input", { "aria-label": "Note for Claude", placeholder: "Note for Claude (optional)", maxlength: "500", onkeydown: (event) => { if (event.key === "Enter") button.click(); } });
+    const result = h("p.hint", { role: "status" }, "Uses your Claude plan.");
+    const button = h("button.btn.small", { onclick: attempt(async () => {
+      button.textContent = "Asking Claude";
+      try {
+        const answer = await api("/api/review/retranslate", "POST", { path, line: line.id, note: note.value });
+        field().value = answer.text;
+        field().closest(".line").querySelector("[id^=skip-]").checked = false;
+        changed();
+        result.textContent = `${answer.warning ? `${answer.warning}. ` : ""}New translation filled in above. Save to use it.`;
+      } finally { button.textContent = "Translate again"; }
+    }) }, "Translate again");
+    return h("div.retry", {}, h("div.under", {}, note, button), result);
+  }
+
   function draw() {
     for (const [side, sheet] of Object.entries(sheets)) {
       const img = h("img", { src: image(side), alt: `${side === "original" ? "Original" : languageName(data.language)} page ${at + 1}` });
@@ -516,9 +533,11 @@ async function reviewScreen(path, number, asked) {
           await linesAreFine(path, [line.id]);
           line.warning = null;
           row.querySelector(".warning").remove();
+          row.querySelector(".retry")?.remove();
           text.focus();
           showChecks(await api("/api/attention"));
-        }) }, "It's fine")));
+        }) }, "It's fine")),
+        line.glossary && again(line, () => text, () => changed()));
       const changed = () => {
         row.classList.toggle("skip", keep.checked);
         if (text.value.trim() === line.text && keep.checked === line.skip && small.checked === line.small && Number(turn.value) === line.turn) delete edits[line.id];

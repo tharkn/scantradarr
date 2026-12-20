@@ -551,6 +551,29 @@ def test_a_line_can_be_turned(load):
         assert np.ptp(np.where(dark)[0]) > 2 * np.ptp(np.where(dark)[1]), "written vertically"
 
 
+def test_a_line_can_be_asked_again(client, done, monkeypatch):
+    T, asked = client.web.T, []
+    def claude(system, prompt, *_, **__):
+        asked.append((system, prompt))
+        return {"text": " Salut, héros "}
+    monkeypatch.setattr(T, "claude", claude)
+    line = client.get("/api/review", params={"path": done}).json()["pages"][0]["lines"][0]
+    assert line["glossary"]
+    ask = lambda **more: client.post("/api/review/retranslate", json={"path": done, "line": "001-1", "note": "say héros", **more})
+    assert ask().json() == {"text": "Salut, héros", "warning": None}
+    system, prompt = asked[0]
+    assert "French" in system and "say héros" in prompt and '"Hero": "Héros"' in prompt and '"present": "Salut"' in prompt
+    assert T.load_lines("A - Ch. 0001", "fr")["001-1"]["text"] == "Salut", "nothing is saved"
+    assert ask(line="nope").status_code == 404 and ask(note="x" * 501).status_code == 422
+    assert ask(path="../x.cbz").status_code == 404
+    def limited(*_, **__):
+        raise T.PlanLimit("You've hit your limit")
+    monkeypatch.setattr(T, "claude", limited)
+    reply = ask()
+    assert reply.status_code == 429 and "plan limit" in reply.json()["detail"]
+    assert ask().status_code == 429, "the next request is not blocked"
+
+
 def test_failures_to_check(client, tmp_path):
     cbz(tmp_path / "lib/A/broken.cbz")
     client.post("/api/queue", json={"paths": ["A/broken.cbz"]})

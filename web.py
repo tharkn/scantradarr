@@ -638,18 +638,44 @@ def review(rel):
     with T.DB.reading() as run:
         checks = checks_of(run, chapter.path.stem, lang)
     options = T.load_lettering(chapter.path.stem, lang)
-    odd = {key: ". ".join(p["message"] for p in found) for key, found in
-           problems(translation, T.Glossary(series, lang).data["terms"], checks).items()}
+    found = problems(translation, T.Glossary(series, lang).data["terms"], checks)
+    odd = {key: ". ".join(p["message"] for p in mine) for key, mine in found.items()}
+    off_glossary = {key for key, mine in found.items() if any(p["kind"] == "glossary" for p in mine)}
     return {"path": rel, "label": describe(rel)[0], "series": series, "language": lang,
             "version": int(translated(rel).stat().st_mtime) if translated(rel).is_file() else 0,
             "pages": [{"name": name, "lines": [
-                {"id": b["id"], "box": b["box"], "en": b["text"], "warning": odd.get(b["id"]),
+                {"id": b["id"], "box": b["box"], "en": b["text"], "warning": odd.get(b["id"]), "glossary": b["id"] in off_glossary,
                  "text": translation.get(b["id"], {}).get("text", ""),
                  "skip": translation.get(b["id"], {}).get("skip", True),
                  # "tight": was too long with the usual lettering, so other choices are offered
                  **options.get(b["id"], {"small": False, "turn": 0}),
                  "tight": (b["id"], "fit") in checks} for b in analysis.get(name, [])]}
                 for name in chapter.names]}
+
+
+retranslating = threading.Lock()
+
+
+def suggest(rel, key, note):
+    """Ask Claude for another translation of one line. The user decides whether to save it."""
+    original(rel)
+    series, stem = Path(rel).parent.name, Path(rel).stem
+    lang = language_of(series)
+    lines = T.load_lines(stem, lang)
+    if key not in lines:
+        raise HTTPException(404, "This line does not exist any more. Reload the page.")
+    if not retranslating.acquire(blocking=False):
+        raise HTTPException(409, "Claude is already translating a line. Try again in a moment.")
+    try:
+        glossary = T.Glossary(series, lang)
+        try:
+            text = T.retranslate(lines, key, note.strip(), glossary, os.environ.get("CLAUDE_MODEL", "sonnet"))
+        except T.PlanLimit as limit:
+            raise HTTPException(429, f"Claude plan limit: {limit}")
+    finally:
+        retranslating.release()
+    odd = T.check_terms(glossary.data["terms"], {key: {"en": lines[key]["en"], "text": text, "skip": False}})
+    return {"text": text, "warning": f"The glossary says {', '.join(f'{en} = {fr}' for _, en, fr, _ in odd)}" if odd else None}
 
 
 def correct(rel, page, lines):
@@ -1182,6 +1208,11 @@ def failure_is_seen(key: str):
 @app.get("/api/crop")
 def get_crop(path: str, line: str):
     return Response(crop(path, line), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
+@app.post("/api/review/retranslate")
+def retranslate_line(path: str = Body(), line: str = Body(), note: str = Body("", max_length=500)):
+    return suggest(path, line, note)
 
 
 @app.get("/api/page")

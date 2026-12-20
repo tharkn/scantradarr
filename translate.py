@@ -337,6 +337,17 @@ You receive one finished chapter as English/{name} pairs, in reading order. The 
 """
 
 
+RETRY_SYSTEM = """You are a professional manga translator working from English into {prompt}.
+The reader of one finished chapter wants one line translated again. You get the glossary, the lines around it, the line \
+as read by OCR, its present translation and often the reader's note.
+- Follow the note. Where it disagrees with the glossary, the note wins for this line.
+- Otherwise the glossary is binding: use its {name} for every term it lists (adapting only plural, gender and articles), \
+its {informal}/{formal}, and its notes. An English word that is only spelled like a term is not that term.
+- Natural, spoken {name}, about as long as the English so it fits the same bubble. Normal sentence case.
+- Don't simply repeat the present translation when the note asks for something else.
+Return only the new {name} for that line."""
+
+
 def instructions(template, lang):
     language = LANGUAGES[lang]
     informal, formal = language["forms"]
@@ -377,14 +388,14 @@ def claude(*request, **options):
         metrics.report("claude_requests_total", result=result)
 
 
-def ask_claude(system, prompt, schema, model, folder, tools=""):
+def ask_claude(system, prompt, schema, model, folder, tools="", timeout=900):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE", "OIDC_", "SCANTRADARR_"))
            or k == "CLAUDE_CODE_OAUTH_TOKEN"}  # how the container signs in
     command = ["claude", "-p", "--model", model, "--system-prompt", system, "--tools", tools,
                "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
                "--output-format", "json", "--json-schema", json.dumps(schema)]
     run = subprocess.run(command, input=prompt, capture_output=True, text=True,
-                         cwd=folder, env=env, timeout=900)
+                         cwd=folder, env=env, timeout=timeout)
     try:
         reply = json.loads(run.stdout)
     except json.JSONDecodeError:
@@ -424,6 +435,29 @@ def flag(run, file, lang, kind, lines, fine=0):
              "ON CONFLICT (file, language, block, kind) DO UPDATE SET text = excluded.text, "
              "fine = CASE WHEN excluded.fine = 1 OR checks.text = excluded.text AND checks.fine = 1 THEN 1 ELSE 0 END",
              [(file, lang, key, kind, text, fine) for key, text in lines.items()])
+
+
+def retranslate(lines, key, note, glossary, model):
+    """A new translation of one line, following the user's note. Nothing is saved. lines: {id: {en, text, skip}}"""
+    ids = list(lines)
+    at = ids.index(key)
+    around = [{"en": lines[k]["en"], "text": lines[k]["text"], **({"this_line": True} if k == key else {})}
+              for k in ids[max(0, at - 6):at + 7] if k == key or not lines[k]["skip"]]
+    prompt = (glossary.prompt() + "\n\nLines around it, in reading order:\n" + json.dumps(around, ensure_ascii=False, indent=0)
+              + "\n\nTranslate this line again:\n"
+              + json.dumps({"en": lines[key]["en"], "present": lines[key]["text"], "note": note}, ensure_ascii=False, indent=0))
+    answer = {"type": "object", "additionalProperties": False, "required": ["text"], "properties": {"text": {"type": "string"}}}
+    language = LANGUAGES[glossary.lang]
+    system = RETRY_SYSTEM.format(name=language["name"], prompt=language["prompt"], informal=language["forms"][0],
+                                 formal=language["forms"][1])
+    with tempfile.TemporaryDirectory() as empty:
+        try:
+            text = claude(system, prompt, answer, model, empty, timeout=120)["text"].strip()
+        except subprocess.TimeoutExpired:
+            raise Stop("Claude took more than 2 minutes. Try again.")
+    if not text:
+        raise Stop("Claude gave no translation. Change the note and try again.")
+    return text
 
 
 # ----------------------------------------------------------------- glossary
