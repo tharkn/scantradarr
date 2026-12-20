@@ -38,13 +38,38 @@ function h(tag, props = {}, ...children) {
   return node;
 }
 
+const notice = document.getElementById("notice");
+let version = null, outdated = false, back = null; // back: resolves when the server answers again
+
+/* While the app restarts, the proxy answers in its place, or nobody does. One loop waits for all requests. */
+function away() {
+  return back ??= (async () => {
+    notice.replaceChildren("Scantradarr is not answering, it is probably restarting. This page reconnects by itself.");
+    do await new Promise((done) => setTimeout(done, 1500));
+    while (!await fetch("/healthz", { cache: "no-store" }).then((r) => r.ok, () => false));
+    back = null;
+    notice.replaceChildren();
+  })();
+}
+
+/* This script is older than the server. Load the new one, unless that would lose something being written. */
+function update() {
+  outdated = true;
+  if (!dirty() && !document.activeElement?.closest("input, textarea, select")) return location.reload();
+  notice.replaceChildren("Scantradarr was updated. ", h("button.btn.small", { onclick: () => location.reload() }, "Reload this page"));
+}
+
 async function api(path, method = "GET", body) {
-  let reply;
-  try {
-    reply = await fetch(path, { method, headers: body ? { "Content-Type": "application/json" } : {}, body: body && JSON.stringify(body) });
-  } catch {
-    throw new Error("The server is not answering.");
+  const reply = await fetch(path, { method, headers: body ? { "Content-Type": "application/json" } : {}, body: body && JSON.stringify(body) }).catch(() => null);
+  if (!reply || [502, 503, 504].includes(reply.status) && !reply.headers.get("Content-Type")?.includes("json")) {
+    const wait = away();
+    if (method !== "GET") throw new Error("Scantradarr is not answering. Try again when it is back.");
+    await wait;
+    return api(path);
   }
+  const now = reply.headers.get("X-Version");
+  version ??= now;
+  if (now && now !== version && !outdated) update();
   if (reply.status === 401) { location.href = "/login"; return new Promise(() => {}); }
   const data = await reply.json().catch(() => ({}));
   if (!reply.ok) throw new Error(typeof data.detail === "string" ? data.detail : `The server refused the request (${reply.status}).`);
@@ -70,7 +95,12 @@ const q = encodeURIComponent;
 const reviewLink = (path, page = 1) => `#/review/${q(path)}/${page}`;
 
 function every(seconds, action) {
-  const timer = setInterval(() => document.hidden || action().catch(() => {}), seconds * 1000);
+  let busy = false; // a request that waits for the server must not pile up
+  const timer = setInterval(async () => {
+    if (document.hidden || busy) return;
+    busy = true;
+    try { await action(); } catch {} finally { busy = false; }
+  }, seconds * 1000);
   return () => clearInterval(timer);
 }
 
@@ -587,6 +617,7 @@ async function route(again = false) {
   if (dirty() && !confirm("Leave without saving your changes?")) { history.replaceState(null, "", current || "#/"); return; }
   current = location.hash;
   dirty = () => false;
+  if (outdated) return location.reload();
   leave?.(); leave = null;
   const [tab = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
   const here = tab === "activity" ? (rest[0] === "history" ? "history" : "queue") : ["", "review", "series"].includes(tab) ? "library" : tab;

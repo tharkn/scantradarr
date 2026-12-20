@@ -635,6 +635,8 @@ async def lifespan(_):
         server.server_close()
 
 
+# Tells an open page that its script is out of date.
+VERSION = hashlib.sha256(b"".join((HERE / "static" / name).read_bytes() for name in ("index.html", "app.js", "app.css"))).hexdigest()[:12]
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
@@ -660,6 +662,7 @@ async def guard(request: Request, call_next):
     response.headers["Referrer-Policy"] = "same-origin"
     if path.startswith("/api/") or path in OPEN:
         response.headers.setdefault("Cache-Control", "no-store")
+        response.headers["X-Version"] = VERSION
     else:
         response.headers.setdefault("Cache-Control", "no-cache")
     return response

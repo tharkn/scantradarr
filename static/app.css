@@ -150,7 +150,8 @@ section > p.dim { margin-bottom: 10px; }
 .book section > textarea { margin-top: 10px; }
 
 #toast { position: fixed; right: 24px; top: 72px; max-width: min(28rem, 90vw); padding: 11px 16px; border-radius: 4px; background: #e2e5ea; color: #191d24; box-shadow: 0 4px 18px rgb(0 0 0 / .45); z-index: 9; }
-#toast:empty { display: none; }
+#toast:empty, #notice:empty { display: none; }
+#notice { position: fixed; left: 50%; bottom: 24px; translate: -50%; width: max-content; max-width: min(40rem, 92vw); padding: 11px 16px; border: 1px solid var(--orange); border-radius: 4px; background: #2b2a2b; color: #fff; box-shadow: 0 4px 18px rgb(0 0 0 / .45); z-index: 9; }
 #toast.bad { background: #b3372f; color: #fff; }
 
 @media (max-width: 75rem) { .desk { grid-template-columns: 1fr 1fr; } .lines { position: static; grid-column: 1 / -1; max-height: none; } }

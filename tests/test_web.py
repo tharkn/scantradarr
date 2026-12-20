@@ -256,6 +256,10 @@ def test_paths_stay_inside(client, tmp_path):
         assert client.get("/api/glossary", params={"series": name}).status_code == 404, name
 
 
+def test_version_of_the_pages(client):
+    assert client.get("/api/me").headers["x-version"] == client.web.VERSION == client.get("/healthz").headers["x-version"]
+
+
 def test_queue_runs_in_order(client, tmp_path):
     rels = ["A/A - Ch. 0001.cbz", "A/A - Vol. 03.cbz"]
     client.post("/api/queue", json={"paths": rels})

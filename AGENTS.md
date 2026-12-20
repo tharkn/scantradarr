@@ -25,6 +25,8 @@ width (390 px), with no error in the console.
 - The language of a series is its own choice if it has one, otherwise the one in Settings. `language_of()` is the only
   place that decides it.
 
+- While the server is away, `api()` in `app.js` waits and repeats reads, never writes. Every answer carries `X-Version`: an open
+  page reloads itself when it changes, unless something is being written.
 - Metrics (`metrics.py`): on their own port, without login, so never a name of a series or a file in them. `translate.py` sends
   counters with `metrics.report()`. A new metric goes in `HELP`, in `prepare()` if it is a counter, and in `README.md`.
 
