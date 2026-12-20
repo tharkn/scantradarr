@@ -139,6 +139,24 @@ section > p.dim { margin-bottom: 10px; }
 .save { position: sticky; bottom: 0; padding: 10px 14px; background: var(--side); border-top: 1px solid var(--line); }
 .save .btn { width: 100%; }
 
+.warning .btn { margin-left: 8px; }
+
+/* To check */
+.flagged { list-style: none; margin: 0; padding: 0; background: var(--side); border-radius: 6px; overflow: hidden; }
+.flagged li { display: flex; gap: 18px; align-items: center; padding: 14px; border-bottom: 1px solid var(--line); }
+.flagged li:last-child { border-bottom: 0; }
+.crop { flex: none; width: 200px; height: 170px; border-radius: 4px; overflow: hidden; background: var(--page); }
+.crop img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.said { flex: 1; min-width: 0; display: grid; gap: 6px; overflow-wrap: anywhere; }
+.said .warning { margin: 0; }
+.said [lang] { font: 700 15px/1.3 Comic, system-ui, sans-serif; }
+.said p:not(.warning) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
+.choices { display: flex; gap: 8px; }
+.checks .group { flex-wrap: wrap; }
+.checks .group .btn { margin-left: auto; align-self: center; }
+.decide { width: 190px; } .decide div { display: flex; justify-content: flex-end; gap: 8px; }
+#to-check { background: var(--orange); color: #191d24; }
+
 /* Glossary */
 .hint { color: var(--dim); max-width: 46rem; }
 .book { display: grid; gap: 30px; margin-top: 22px; }
@@ -179,6 +197,8 @@ section > p.dim { margin-bottom: 10px; }
   .selection { margin: 18px -14px -14px; bottom: -14px; padding: 10px 14px; } .selection p { width: 100%; }
   .files td, .files th { padding-inline: 8px; } .files .size, .files .when { display: none; } .files .tick { width: 34px; } .files .status { width: 112px; } .files .bar { width: 130px; } .files .acts { width: 84px; }
   .desk { grid-template-columns: 1fr; } .sheet.original { display: none; }
+  .flagged li { flex-wrap: wrap; gap: 12px; align-items: flex-start; } .crop { width: 110px; height: 120px; } .choices { width: 100%; } .choices .btn { flex: 1; min-height: 38px; }
+  nav a { position: relative; white-space: nowrap; } #to-check { position: absolute; top: 3px; left: calc(50% + 14px); } #to-check:not(:empty) { margin: 0; padding: 0 6px; font-size: 11px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 

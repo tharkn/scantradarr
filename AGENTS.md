@@ -29,6 +29,8 @@ width (390 px), with no error in the console.
   page reloads itself when it changes, unless something is being written.
 - The schedule lives in `Queue.next()`: it adds one file at a time, marked `automatic`, when nothing else waits. It must never
   spend more of the Claude plan than `files` a day, also after a restart (`state` table, key `automatic`).
+- To check: the `checks` table holds what `translate.py` found (`flag()`) and what the user accepted. `problems()` in `web.py` is the
+  only place that decides what still counts; glossary differences are computed there, never stored unless accepted.
 - Metrics (`metrics.py`): on their own port, without login, so never a name of a series or a file in them. `translate.py` sends
   counters with `metrics.report()`. A new metric goes in `HELP`, in `prepare()` if it is a counter, and in `README.md`.
 

@@ -69,6 +69,17 @@ takes one file of each series in turn. You choose the series on their pages, or 
 
 The times are those of the server: in a container, set `TZ`, for example `TZ=Europe/Paris`.
 
+## To check
+
+This page lists what needs your eyes, with a count in the menu:
+
+- lines too long for their space, shown with a picture of the result;
+- lines that Claude left out, still in English;
+- lines that don't use the word of the glossary. Many are fine: "ten days" is not the power called Ten;
+- files that failed, and a queue stopped by an error.
+
+**Correct** opens the line in Review. **It's fine** takes it off the list, until its text or its glossary term changes.
+
 ## Glossaries
 
 One per series folder and per language, edited on the series page.

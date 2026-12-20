@@ -14,7 +14,7 @@ const shapes = {
   edit: "M4 20l1-4L16 5l3 3L8 19zM14 7l3 3", translate: "M3 6h10M8 3v3M5 6c1 4 4 7 7 8M11 6c-1 4-4 7-8 8M12 21l4.5-11L21 21M13.6 17h5.8",
   settings: "M4 7h9M19 7h1M4 17h1M11 17h9M16 4.500a2.500 2.500 0 1 0 0 5a2.500 2.500 0 1 0 0-5M8 14.500a2.500 2.500 0 1 0 0 5a2.500 2.500 0 1 0 0-5",
   folder: "M3 6h6l2 2.500h10V19H3z",
-  log: "M5 6h14M5 12h14M5 18h9",
+  log: "M5 6h14M5 12h14M5 18h9", check: "M12 3.500l9.500 16.500h-19zM12 10v4.500M12 17.300v.2",
 };
 function icon(name) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"), path = document.createElementNS(svg.namespaceURI, "path");
@@ -92,7 +92,7 @@ const attempt = (action) => async (event) => {
 };
 const count = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
 const q = encodeURIComponent;
-const reviewLink = (path, page = 1) => `#/review/${q(path)}/${page}`;
+const reviewLink = (path, page = 1, line = "") => `#/review/${q(path)}/${page}${line && `/${q(line)}`}`;
 
 function every(seconds, action) {
   let busy = false; // a request that waits for the server must not pile up
@@ -136,8 +136,11 @@ const languageOptions = (chosen) => Object.entries(langs.languages).map(([code, 
 
 function showCount(queue) {
   const open = queue.items.filter((i) => i.state === "waiting" || i.state === "running").length;
-  for (const badge of document.querySelectorAll(".count")) badge.textContent = open || "";
+  for (const badge of document.querySelectorAll(".queued")) badge.textContent = open || "";
 }
+
+const showChecks = (found) => { document.getElementById("to-check").textContent = found.count || ""; };
+const linesAreFine = (path, lines) => api("/api/attention/fine", "POST", { path, lines });
 
 // ---------------------------------------------------------------- library
 
@@ -348,6 +351,54 @@ async function activityScreen(tab) {
   return every(2, load);
 }
 
+// --------------------------------------------------------------- to check
+
+async function checkScreen() {
+  const body = h("div.checks"), kind = h("select", { "aria-label": "Show", onchange: () => draw() },
+    h("option", { value: "" }, "Everything"), h("option", { value: "fit" }, "Too long for its space"), h("option", { value: "missing" }, "Not translated"), h("option", { value: "glossary" }, "Differs from the glossary"));
+  let data, snapshot = "";
+
+  const fine = (file, lines) => attempt(async () => {
+    const buttons = [...body.querySelectorAll(".fine")], at = buttons.indexOf(document.activeElement);
+    await linesAreFine(file.path, lines.map((l) => l.id));
+    await load();
+    if (at >= 0) [...body.querySelectorAll(".fine")].slice(0, at + 1).pop()?.focus();
+  });
+
+  function line(file, l) {
+    const link = reviewLink(file.path, l.page, l.id), picture = h("img", { src: `/api/crop?path=${q(file.path)}&line=${q(l.id)}&v=${file.version}`, alt: "", loading: "lazy" });
+    picture.addEventListener("error", () => picture.remove());
+    return h("li", {}, h("a.crop", { href: link, "aria-label": `Review page ${l.page}: ${l.text || l.en}` }, picture),
+      h("div.said", {}, l.problems.map((p) => h("p.warning", {}, p.message)), h("p", { lang: file.language }, l.text || l.en), l.text && h("p.dim", {}, l.en), h("p.dim", {}, `Page ${l.page}`)),
+      h("div.choices", {}, h("a.btn.small", { href: link }, icon("edit"), "Correct"), h("button.btn.small.fine", { onclick: fine(file, [l]) }, "It's fine")));
+  }
+
+  function draw() {
+    const files = data.files.map((f) => ({ ...f, lines: f.lines.filter((l) => !kind.value || l.problems.some((p) => p.kind === kind.value)) })).filter((f) => f.lines.length);
+    body.replaceChildren(...[
+      !kind.value && data.stopped && h("div.notice", {}, h("p", {}, h("strong", {}, "The queue is stopped. "), data.stopped), h("a.btn", { href: "#/activity" }, "Open the queue")),
+      !kind.value && data.failed.length > 0 && h("section", {}, h("h2.group", {}, "Failed"), h("table.files", {}, h("tbody", {}, data.failed.map((i) => h("tr", {},
+        h("td", {}, `${i.series} ${i.label}`, h("div.problem", {}, i.message)),
+        h("td.decide", {}, h("div", {}, h("button.btn.small", { onclick: attempt(async () => { showCount(await api("/api/queue", "POST", { paths: [i.path] })); await load(); toast("Added to the queue"); }) }, "Try again"),
+          h("button.btn.small", { onclick: attempt(async () => { await api(`/api/queue/${i.id}/seen`, "POST"); await load(); }) }, "Dismiss")))))))),
+      ...files.map((f) => h("section", {}, h("h2.group", {}, h("a", { href: seriesLink(f.series) }, f.series), ` ${f.label}`, h("span.dim", {}, count(f.lines.length, "line")),
+        f.lines.length > 1 && h("button.btn.small", { onclick: (event) => confirm(`Accept ${count(f.lines.length, "line")} of ${f.series} ${f.label} as they are?`) && fine(f, f.lines)(event) }, "All fine")),
+        h("ul.flagged", {}, f.lines.map((l) => line(f, l))))),
+      !files.length && (kind.value || !data.count) && empty("check", kind.value ? "None of these" : "Nothing to check", "Lines that don't fit, differ from the glossary or were left out, and files that failed, show up here."),
+    ].filter(Boolean));
+  }
+
+  async function load() {
+    data = await api("/api/attention");
+    showChecks(data);
+    const now = JSON.stringify(data);
+    if (now !== snapshot) { snapshot = now; draw(); }
+  }
+  await load();
+  screen("To check", [kind], body);
+  return every(15, load);
+}
+
 // --------------------------------------------------------------- glossary
 
 async function glossaryScreen(name) {
@@ -406,7 +457,7 @@ async function glossaryScreen(name) {
 
 // ----------------------------------------------------------------- review
 
-async function reviewScreen(path, number) {
+async function reviewScreen(path, number, asked) {
   let data = await api(`/api/review?path=${q(path)}`), edits = {}, on = null;
   const at = Math.min(Math.max(1, number), data.pages.length) - 1, page = data.pages[at];
   const image = (side) => `/api/page?path=${q(path)}&name=${q(page.name)}&side=${side}&v=${data.version}`;
@@ -423,6 +474,7 @@ async function reviewScreen(path, number) {
       edits = {};
       draw();
       toast("Page redrawn");
+      api("/api/attention").then(showChecks, () => {});
     } finally { sheets.translated.classList.remove("busy"); save.textContent = "Save and redraw page"; setTimeout(() => (save.disabled = !dirty())); }
   }) }, "Save and redraw page");
 
@@ -455,7 +507,13 @@ async function reviewScreen(path, number) {
       const row = h("div.line", { "data-line": line.id, onfocusin: () => on !== line.id && choose(line.id, "list") },
         h("label", { for: text.id }, line.en), text,
         h("div.under", {}, keep, h("label", { for: keep.id }, "Leave in English")),
-        line.warning && h("p.warning", {}, line.warning));
+        line.warning && h("p.warning", {}, line.warning, h("button.btn.small", { onclick: attempt(async () => {
+          await linesAreFine(path, [line.id]);
+          line.warning = null;
+          row.querySelector(".warning").remove();
+          text.focus();
+          showChecks(await api("/api/attention"));
+        }) }, "It's fine")));
       const changed = () => {
         row.classList.toggle("skip", keep.checked);
         if (text.value.trim() === line.text && keep.checked === line.skip) delete edits[line.id];
@@ -478,6 +536,7 @@ async function reviewScreen(path, number) {
     h("div.pager", {}, iconButton("back", "Previous page", { disabled: at === 0, onclick: () => go(at) }), jump, iconButton("next", "Next page", { disabled: at === data.pages.length - 1, onclick: () => go(at + 2) }))],
     h("div.desk", {}, sheets.original, sheets.translated, list));
   draw();
+  if (page.lines.some((line) => line.id === asked)) choose(asked);
 }
 
 // --------------------------------------------------------------- settings
@@ -671,7 +730,7 @@ async function route(again = false) {
     else link.removeAttribute("aria-current");
   const asked = current;
   try {
-    const stop = await (tab === "activity" ? activityScreen(rest[0]) : tab === "series" ? (rest[1] === "glossary" ? glossaryScreen(rest[0]) : seriesScreen(rest[0])) : tab === "settings" ? settingsScreen() : tab === "review" ? reviewScreen(rest[0], Number(rest[1]) || 1) : libraryScreen());
+    const stop = await (tab === "activity" ? activityScreen(rest[0]) : tab === "series" ? (rest[1] === "glossary" ? glossaryScreen(rest[0]) : seriesScreen(rest[0])) : tab === "check" ? checkScreen() : tab === "settings" ? settingsScreen() : tab === "review" ? reviewScreen(rest[0], Number(rest[1]) || 1, rest[2]) : libraryScreen());
     if (asked === current) leave = stop; else stop?.();
     document.title = `${view.querySelector("h1").textContent || rest[0] || "Scantradarr"} - Scantradarr`;
   } catch (error) {
@@ -684,9 +743,12 @@ addEventListener("beforeunload", (event) => { if (dirty()) event.preventDefault(
 const me = await api("/api/me");
 langs = await api("/api/languages");
 if (me.login) document.getElementById("me").append(me.name, h("button.btn", { onclick: attempt(async () => { await api("/logout", "POST"); location.href = "/signed-out"; }) }, "Sign out"));
-for (const name of ["library", "settings"]) document.querySelector(`nav [data-tab=${name}]`).prepend(icon(name));
+for (const name of ["library", "check", "settings"]) document.querySelector(`nav [data-tab=${name}]`).prepend(icon(name));
 menu.prepend(icon("activity"));
 menu.append(icon("next"));
 if (!location.hash) history.replaceState(null, "", "#/"), (current = "#/");
 api("/api/queue").then(showCount).catch(() => {});
+const countChecks = () => api("/api/attention").then(showChecks);
+countChecks().catch(() => {});
+every(60, countChecks);
 route();

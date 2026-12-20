@@ -10,10 +10,11 @@
   <a class="name" href="#/"><img src="/icon.svg" alt="" width="28" height="28">Scantradarr</a>
   <nav aria-label="Main">
     <a href="#/" data-tab="library"><span>Library</span></a>
+    <a href="#/check" data-tab="check"><span>To check</span> <b class="count" id="to-check"></b></a>
     <div class="group-nav">
-      <button type="button" id="activity" aria-expanded="false" aria-controls="activity-links"><span>Activity</span> <b class="count"></b></button>
+      <button type="button" id="activity" aria-expanded="false" aria-controls="activity-links"><span>Activity</span> <b class="count queued"></b></button>
       <div id="activity-links" hidden>
-        <a href="#/activity" data-tab="queue"><span>Queue</span> <b class="count"></b></a>
+        <a href="#/activity" data-tab="queue"><span>Queue</span> <b class="count queued"></b></a>
         <a href="#/activity/history" data-tab="history"><span>History</span></a>
       </div>
     </div>

@@ -411,8 +411,18 @@ def translate(blocks, before, glossary, chapter, model):
     missing = [b["id"] for b in todo if b["id"] not in done]
     if missing:
         print(f"  warning: no translation for {', '.join(missing)}; left in English")
+        with DB.writing() as run:
+            flag(run, chapter, glossary.lang, "missing", {key: "" for key in missing})
     glossary.add(data, chapter)
     return {b["id"]: {"en": b["en"], **done.get(b["id"], {"text": "", "skip": True})} for b in todo}
+
+
+def flag(run, file, lang, kind, lines, fine=0):
+    """Lines someone should look at, {block id: text}. What was accepted stays accepted while its text is the same."""
+    run.many("INSERT INTO checks (file, language, block, kind, text, fine) VALUES (?, ?, ?, ?, ?, ?) "
+             "ON CONFLICT (file, language, block, kind) DO UPDATE SET text = excluded.text, "
+             "fine = CASE WHEN excluded.fine = 1 OR checks.text = excluded.text AND checks.fine = 1 THEN 1 ELSE 0 END",
+             [(file, lang, key, kind, text, fine) for key, text in lines.items()])
 
 
 # ----------------------------------------------------------------- glossary
@@ -490,24 +500,29 @@ class Glossary:
 
     def check(self, translation):
         """Lines whose English has a glossary term but whose translation doesn't: [(id, en, term, line)]."""
-        # Longest first, so "King of Heroes" doesn't also count as "Heroes".
-        terms = sorted(((plain(en), plain(text), en, text) for en, text in self.data["terms"].items()),
-                       key=lambda t: -len(t[0]))
-        odd = []
-        for key, line in translation.items():
-            if line["skip"]:
+        return check_terms(self.data["terms"], translation)
+
+
+def check_terms(terms, translation):
+    # Longest first, so "King of Heroes" doesn't also count as "Heroes".
+    terms = sorted(((plain(en), plain(text), en, text) for en, text in terms.items()), key=lambda t: -len(t[0]))
+    odd = []
+    for key, line in translation.items():
+        if line["skip"]:
+            continue
+        english, translated = plain(line["en"]), plain(line["text"])
+        for en_key, text_key, en, text in terms:
+            if en_key not in english:  # much faster than the pattern, and almost always enough
                 continue
-            english, translated = plain(line["en"]), plain(line["text"])
-            for en_key, text_key, en, text in terms:
-                pattern = r"(?<!\w)" + re.escape(en_key) + r"(?:s|es)?(?!\w)"
-                if not re.search(pattern, english):
-                    continue
-                english = re.sub(pattern, " | ", english)
-                # every word of the term, allowing for plural, gender and case endings
-                stems = [w[:max(3, len(w) - 2)] for w in re.findall(r"\w+", text_key) if len(w) > 2 or w.isdigit()]
-                if not all(stem in translated for stem in stems or [text_key]):
-                    odd.append((key, en, text, line["text"]))
-        return odd
+            pattern = r"(?<!\w)" + re.escape(en_key) + r"(?:s|es)?(?!\w)"
+            if not re.search(pattern, english):
+                continue
+            english = re.sub(pattern, " | ", english)
+            # every word of the term, allowing for plural, gender and case endings
+            stems = [w[:max(3, len(w) - 2)] for w in re.findall(r"\w+", text_key) if len(w) > 2 or w.isdigit()]
+            if not all(stem in translated for stem in stems or [text_key]):
+                odd.append((key, en, text, line["text"]))
+    return odd
 
 
 def series_name(info, cbz):
@@ -1071,6 +1086,8 @@ def translate_chapter(path, output, model, net, lang, redo=False, series=None):
     analysis, translation = chapter.analysis, chapter.translation(lang)
     if redo:
         translation = {}
+        with DB.writing() as run:
+            run("DELETE FROM checks WHERE file = ? AND language = ?", (chapter.path.stem, lang))
         if not chapter.in_other_languages(lang):  # the reading is shared: their lines point into it
             analysis = {}
     total = len(chapter.names)
@@ -1164,6 +1181,11 @@ def write(chapter, output, source, names, net, lang, tick):
         partial.replace(output)
     finally:
         partial.unlink(missing_ok=True)
+    with DB.writing() as run:
+        drawn = {b["id"] for name in names for b in analysis.get(name, [])} - set(tight)
+        run.many("DELETE FROM checks WHERE file = ? AND language = ? AND kind = 'fit' AND block = ?",
+                 [(chapter.path.stem, lang, key) for key in sorted(drawn)])
+        flag(run, chapter.path.stem, lang, "fit", {key: translation[key]["text"] for key in tight})
     return changed, tight
 
 

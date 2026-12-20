@@ -229,6 +229,21 @@ class Queue:
         for item in self.items:
             if item["state"] == "running":  # the app was restarted meanwhile
                 item["state"] = "waiting"
+        self.checks_from_logs()
+
+    def checks_from_logs(self):
+        """Once: before the checks table, what did not fit was only written in the logs."""
+        with T.DB.writing() as run:
+            if run("SELECT 1 FROM state WHERE key = 'checks'"):
+                return
+            run("INSERT INTO state (key, value) VALUES ('checks', '1')")
+            for item in self.items:
+                file, lang = Path(item["path"]).stem, item["language"]
+                keys = [key for line in item["log"] if line.startswith("Did not fit, check by eye: ")
+                        for key in line.split(": ", 1)[1].split(", ")]
+                if keys and item["state"] == "done":
+                    texts = dict(run("SELECT block, text FROM lines WHERE file = ? AND language = ?", (file, lang)))
+                    T.flag(run, file, lang, "fit", {key: texts[key] for key in keys if key in texts})
 
     def start(self):
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -284,6 +299,14 @@ class Queue:
                                    "started": None, "finished": None})
             self.save()
             self.wake.notify_all()
+
+    def seen(self, key):
+        with self.lock:
+            item = next((i for i in self.items if i["id"] == key and i["state"] == "failed"), None)
+            if not item:
+                raise HTTPException(404, "This file is not in the history any more.")
+            item["seen"] = True
+            self.save()
 
     def remove(self, key):
         """Cancel a running or waiting file, or clear a finished one."""
@@ -499,14 +522,123 @@ def gauges():
 redrawing = threading.Lock()
 
 
+def problems(lines, terms, checks):
+    """{block id: [{kind, message, about}]} for the lines of one file. checks: {(block id, kind): (text, fine)}"""
+    found = {}
+    for (key, kind), (text, fine) in checks.items():
+        line = lines.get(key)
+        if fine or not line or line["text"] != text or line["skip"] != (kind == "missing"):
+            continue  # accepted, or changed since
+        if kind == "fit":
+            found.setdefault(key, []).append({"kind": kind, "message": "Too long for its space", "about": text})
+        elif kind == "missing":
+            found.setdefault(key, []).append({"kind": kind, "message": "Claude gave no translation, so it is still in English", "about": text})
+    odd = {}
+    for key, en, text, _ in T.check_terms(terms, lines):
+        odd.setdefault(key, []).append(f"{en} = {text}")
+    for key, pairs in odd.items():
+        about = f"{', '.join(pairs)}: {lines[key]['text']}"
+        if checks.get((key, "glossary")) != (about, 1):
+            found.setdefault(key, []).append({"kind": "glossary", "message": f"The glossary says {', '.join(pairs)}", "about": about})
+    return found
+
+
+def checks_of(run, file, lang):
+    return {(key, kind): (text, fine) for key, kind, text, fine in
+            run("SELECT block, kind, text, fine FROM checks WHERE file = ? AND language = ?", (file, lang))}
+
+
+attention_lock = threading.Lock()
+attention_known = {}  # {path: (what it was made from, its lines)}: most files don't change between two visits
+
+
+def attention():
+    """All that waits for a decision of the user."""
+    with queue.lock:
+        stopped = queue.paused["message"] if queue.paused and not queue.paused["until"] else None
+        failed = [{"id": i["id"], "path": i["path"], "series": Path(i["path"]).parent.name, "label": describe(i["path"])[0],
+                   "message": i["message"]} for i in queue.items if i["state"] == "failed" and not i.get("seen")]
+        busy = {i["path"] for i in queue.items if i["state"] in ("waiting", "running")}
+    ready = [(s, f) for s in library() for f in s["files"]
+             if f["translated"] and not f.get("linked") and f["path"] not in busy]
+    files, known = [], {}
+    with attention_lock, T.DB.reading() as run:
+        terms, checks = {}, {}
+        for series, lang, en, text in run("SELECT series, language, en, text FROM terms"):
+            terms.setdefault((series, lang), {})[en] = text
+        for file, lang, *row in run("SELECT file, language, block, kind, text, fine FROM checks"):
+            checks.setdefault((file, lang), {})[row[0], row[1]] = (row[2], row[3])
+        for s, f in ready:
+            path, lang, stem = f["path"], s["language"], Path(f["path"]).stem
+            words, mine = terms.get((s["name"], lang), {}), checks.get((stem, lang), {})
+            try:
+                version = translated(path, lang).stat().st_mtime_ns
+            except OSError:
+                continue  # gone since
+            made_from = (lang, version, hash(frozenset(words.items())), hash(frozenset(mine.items())))
+            if attention_known.get(path, (None,))[0] != made_from:
+                lines = {key: {"en": en, "text": text, "skip": bool(skip)} for key, en, text, skip in
+                         run("SELECT block, en, text, skip FROM lines WHERE file = ? AND language = ?", (stem, lang))}
+                found, out = problems(lines, words, mine), []
+                for position, blocks in run("SELECT position, blocks FROM pages WHERE file = ? ORDER BY position", (stem,)) if found else ():
+                    out += [{"id": b["id"], "page": position + 1, "en": lines[b["id"]]["en"], "text": lines[b["id"]]["text"],
+                             "problems": found[b["id"]]} for b in json.loads(blocks) if b["id"] in found]
+                attention_known[path] = (made_from, out)
+            known[path] = attention_known[path]
+            if known[path][1]:
+                files.append({"path": path, "series": s["name"], "label": f["label"], "language": lang,
+                              "version": version // 10**9, "lines": known[path][1]})
+        attention_known.clear()
+        attention_known.update(known)
+    return {"stopped": stopped, "failed": failed, "files": files,
+            "count": bool(stopped) + len(failed) + sum(len(f["lines"]) for f in files)}
+
+
+def accept(rel, keys):
+    """These lines are fine as they are. They come back only if they change."""
+    original(rel)
+    series, stem = Path(rel).parent.name, Path(rel).stem
+    lang = language_of(series)
+    lines, terms = T.load_lines(stem, lang), T.Glossary(series, lang).data["terms"]
+    with T.DB.writing() as run:
+        found = problems(lines, terms, checks_of(run, stem, lang))
+        for key in keys:
+            for problem in found.get(key, []):
+                T.flag(run, stem, lang, problem["kind"], {key: problem["about"]}, fine=1)
+
+
+def crop(rel, key):
+    """The part of a translated page around one line."""
+    for page, blocks in T.load_pages(original(rel).stem).items():
+        box = next((b["box"] for b in blocks if b["id"] == key), None)
+        if box:
+            break
+    else:
+        raise HTTPException(404, "This line does not exist any more.")
+    try:
+        with zipfile.ZipFile(translated(rel)) as z:
+            image = Image.open(io.BytesIO(z.read(page))).convert("RGB")
+    except (KeyError, OSError, zipfile.BadZipFile):
+        raise HTTPException(404, "This page could not be read.")
+    x1, y1, x2, y2 = box
+    margin = max(40, (x2 - x1) // 3, (y2 - y1) // 3)
+    part = image.crop((max(0, x1 - margin), max(0, y1 - margin), min(image.width, x2 + margin), min(image.height, y2 + margin)))
+    part.thumbnail((480, 480))
+    out = io.BytesIO()
+    part.save(out, "JPEG", quality=85)
+    return out.getvalue()
+
+
 def review(rel):
     chapter, series = T.Chapter(original(rel)), Path(rel).parent.name
     lang = language_of(series)
     analysis, translation = chapter.analysis, chapter.translation(lang)
     if not analysis or not translation:
         raise HTTPException(404, "This file has not been translated yet.")
-    glossary = T.Glossary(series, lang)
-    odd = {key: f"The glossary says {en} = {text}" for key, en, text, _ in glossary.check(translation)}
+    with T.DB.reading() as run:
+        checks = checks_of(run, chapter.path.stem, lang)
+    odd = {key: ". ".join(p["message"] for p in found) for key, found in
+           problems(translation, T.Glossary(series, lang).data["terms"], checks).items()}
     return {"path": rel, "label": describe(rel)[0], "series": series, "language": lang,
             "version": int(translated(rel).stat().st_mtime) if translated(rel).is_file() else 0,
             "pages": [{"name": name, "lines": [
@@ -1017,6 +1149,29 @@ def get_review(path: str):
 def put_review(path: str = Body(), page: str = Body(), lines: dict[str, dict] = Body()):
     correct(path, page, lines)
     return review(path)
+
+
+@app.get("/api/attention")
+def get_attention():
+    return attention()
+
+
+@app.post("/api/attention/fine")
+def lines_are_fine(path: str = Body(), lines: list[str] = Body()):
+    accept(path, lines)
+    return {"ok": True}
+
+
+@app.post("/api/queue/{key}/seen")
+def failure_is_seen(key: str):
+    """It stays in the history, and the schedule still leaves it alone."""
+    queue.seen(key)
+    return {"ok": True}
+
+
+@app.get("/api/crop")
+def get_crop(path: str, line: str):
+    return Response(crop(path, line), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
 
 
 @app.get("/api/page")

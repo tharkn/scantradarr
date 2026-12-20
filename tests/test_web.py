@@ -452,6 +452,90 @@ def test_glossary_edits_merge_with_a_running_translation(client, done, tmp_path)
     assert client.patch("/api/glossary?series=A", json={"address": {"A -> B": "du"}}).status_code == 422
 
 
+# ---------------------------------------------------------------- to check
+
+def flagged(c):
+    return {line["id"]: [p["kind"] for p in line["problems"]] for f in c.get("/api/attention").json()["files"] for line in f["lines"]}
+
+
+def mark(c, kind, lines):
+    with c.web.T.DB.writing() as run:
+        c.web.T.flag(run, "A - Ch. 0001", "fr", kind, lines)
+
+
+def test_lines_to_check(client, done):
+    assert flagged(client) == {"001-1": ["glossary"]}
+    mark(client, "fit", {"001-1": "Salut", "gone-1": "x"})
+    found = client.get("/api/attention").json()
+    assert flagged(client) == {"001-1": ["fit", "glossary"]} and found["count"] == 1
+    assert found["files"][0]["lines"][0]["page"] == 1 and found["files"][0]["label"] == "Ch. 1"
+    assert client.get("/api/crop", params={"path": done, "line": "001-1"}).content[:2] == b"\xff\xd8"
+    assert client.get("/api/crop", params={"path": done, "line": "x"}).status_code == 404
+    assert client.get("/api/crop", params={"path": "../x.cbz", "line": "001-1"}).status_code == 404
+    assert client.post("/api/attention/fine", json={"path": done, "lines": ["001-1"]}).status_code == 200
+    assert client.get("/api/attention").json()["count"] == 0
+    assert client.get("/api/review", params={"path": done}).json()["pages"][0]["lines"][0]["warning"] is None
+    mark(client, "fit", {"001-1": "Salut"})
+    assert flagged(client) == {}, "drawn again with the same text: still fine"
+    client.patch("/api/glossary?series=A", json={"terms": {"Hero": "Championne"}})
+    assert flagged(client) == {"001-1": ["glossary"]}, "another term is another question"
+
+
+def test_a_correction_settles_it(client, done):
+    mark(client, "fit", {"001-1": "Salut"})
+    client.put("/api/review", json={"path": done, "page": "001.jpg", "lines": {"001-1": {"text": "Héros", "skip": False}}})
+    assert flagged(client) == {}
+    mark(client, "fit", {"001-1": "Héros"})
+    assert flagged(client) == {"001-1": ["fit"]}, "unless the new text is too long as well"
+
+
+def test_failures_to_check(client, tmp_path):
+    cbz(tmp_path / "lib/A/broken.cbz")
+    client.post("/api/queue", json={"paths": ["A/broken.cbz"]})
+    until(lambda: state(client, "A/broken.cbz") == "failed")
+    failed = client.get("/api/attention").json()["failed"]
+    assert [(f["path"], f["message"]) for f in failed] == [("A/broken.cbz", "This page is damaged")]
+    client.post(f"/api/queue/{failed[0]['id']}/seen")
+    assert client.get("/api/attention").json()["count"] == 0 and state(client, "A/broken.cbz") == "failed"
+    cbz(tmp_path / "lib/A/login.cbz")
+    client.post("/api/queue", json={"paths": ["A/login.cbz"]})
+    until(lambda: client.get("/api/attention").json()["stopped"])
+    assert "Invalid API key" in client.get("/api/attention").json()["stopped"]
+
+
+def test_old_logs_are_taken_over_once(client, done, load):
+    item = {"id": "old", "path": done, "state": "done", "language": "fr", "linked": False, "message": "", "started": 1, "finished": 2,
+            "log": ["Did not fit, check by eye: 001-1, 009-9"]}
+    with client.web.T.DB.writing() as run:
+        run("DELETE FROM state WHERE key = 'checks'")
+        run("INSERT INTO queue (id, position, data) VALUES ('old', 1, ?)", (json.dumps(item),))
+    client.web.queue.load()
+    assert flagged(client) == {"001-1": ["fit", "glossary"]}
+    client.post("/api/attention/fine", json={"path": done, "lines": ["001-1"]})
+    client.web.queue.load()
+    assert flagged(client) == {}
+
+
+def test_translation_records_what_to_check(client, done, tmp_path, monkeypatch):
+    T = client.web.T
+    def rows():
+        with T.DB.reading() as run:
+            return run("SELECT block, kind, text, fine FROM checks ORDER BY block")
+    chapter, tight = T.Chapter(tmp_path / "lib" / done), ["001-1"]
+    monkeypatch.setattr(T, "letter", lambda page, blocks, *_: (None, tight if blocks else []))
+    T.write(chapter, tmp_path / "out_fr" / done, chapter.zip, chapter.names, None, "fr", lambda i: None)
+    assert rows() == [("001-1", "fit", "Salut", 0)]
+    T.write(chapter, tmp_path / "out_fr" / done, chapter.zip, ["002.jpg"], None, "fr", lambda i: None)
+    assert len(rows()) == 1, "another page says nothing about this one"
+    tight = []
+    T.write(chapter, tmp_path / "out_fr" / done, chapter.zip, ["001.jpg"], None, "fr", lambda i: None)
+    assert rows() == []
+    monkeypatch.setattr(T, "claude", lambda *_, **__: {"blocks": [], "terms": [], "address": []})
+    lines = T.translate([{"id": "001-1", "text": "Hello Hero"}], [], T.Glossary("A", "fr"), chapter.path.stem, "m")
+    chapter.save("fr", lines)
+    assert flagged(client) == {"001-1": ["missing"]}
+
+
 # ---------------------------------------------------------------- pipeline
 
 def test_parts_never_split_a_page(load):

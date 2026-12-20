@@ -24,6 +24,10 @@ TABLES = {
     # notes and chapters are JSON lists
     "glossaries": "series TEXT, language TEXT, notes TEXT NOT NULL, chapters TEXT NOT NULL, PRIMARY KEY (series, language)",
     "terms": "series TEXT, language TEXT, en TEXT, text TEXT NOT NULL, PRIMARY KEY (series, language, en)",
+    # what someone should look at: fit (the text was too long), missing (Claude left it out), glossary (only once it is fine).
+    # text is what it was about: when the line changes, the row no longer counts. fine is 1 once the user has accepted it.
+    "checks": "file TEXT, language TEXT, block TEXT, kind TEXT, text TEXT NOT NULL, fine INTEGER NOT NULL, "
+              "PRIMARY KEY (file, language, block, kind)",
     "address": "series TEXT, language TEXT, pair TEXT, form TEXT NOT NULL, PRIMARY KEY (series, language, pair)",
 }
 LOCK = 7226872  # PostgreSQL: one writer at a time, as SQLite does by itself
