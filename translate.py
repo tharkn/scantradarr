@@ -48,6 +48,7 @@ import onnxruntime as ort
 import pyphen
 from PIL import Image, ImageDraw, ImageFont
 
+import model_files
 from languages import ENGLISH, LANGUAGES
 
 try:  # macOS reads text with Apple Vision, anything else with RapidOCR
@@ -57,7 +58,7 @@ except ImportError:
     Vision = None
 
 HERE = Path(__file__).resolve().parent
-DATA = Path(os.environ.get("SCANTRADARR_DATA", HERE))  # work/ and glossary/ live here
+DATA = Path(os.environ.get("SCANTRADARR_DATA", HERE))  # work/, glossary/ and models/ live here
 FONT = HERE / "fonts" / "ComicNeue-Bold.ttf"
 LOUD = HERE / "fonts" / "Bangers-Regular.ttf"  # shouts and skill names
 IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".avif"}
@@ -91,6 +92,13 @@ def load_json(path, default):
 
 # ------------------------------------------------------------------- detect
 
+def model_path(name):
+    try:
+        return str(model_files.fetch(name, DATA / "models", lambda done, total: progress("download", done, total)))
+    except model_files.Unavailable as error:
+        raise Stop(str(error)) from error
+
+
 def session(name):
     options = ort.SessionOptions()
     options.log_severity_level = 3
@@ -98,7 +106,7 @@ def session(name):
     providers = ["CPUExecutionProvider"]
     if has_cuda():
         providers.insert(0, ("CUDAExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"}))
-    net = ort.InferenceSession(str(HERE / "models" / name), options, providers=providers)
+    net = ort.InferenceSession(model_path(name), options, providers=providers)
     print(f"  {name}: {'graphics card' if net.get_providers()[0].startswith('CUDA') else 'CPU'}", flush=True)
     return net
 
@@ -187,6 +195,7 @@ def rapid():
     from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
     return RapidOCR(params={
         "Rec.lang_type": LangRec.EN, "Rec.model_type": ModelType.MOBILE, "Rec.ocr_version": OCRVersion.PPOCRV5,
+        "Rec.model_path": model_path(model_files.READER),
         "EngineConfig.onnxruntime.use_cuda": has_cuda(), "Global.log_level": "error"})
 
 

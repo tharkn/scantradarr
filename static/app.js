@@ -257,7 +257,7 @@ async function seriesScreen(name) {
 
 // --------------------------------------------------------------- activity
 
-const stages = { read: ["Reading", "page"], translate: ["Translating", "part"], letter: ["Lettering", "page"] };
+const stages = { download: ["Downloading a model", "MB"], read: ["Reading", "page"], translate: ["Translating", "part"], letter: ["Lettering", "page"] };
 
 async function activityScreen(tab) {
   const history = tab === "history", body = h("div"), open = new Set();
@@ -479,8 +479,10 @@ async function settingsScreen() {
   const out = field("out", "Translated folder", "Where the translated files go, with the same file names as in the library. If the last folder of the path doesn't exist, it is created.");
   const example = h("p.hint"), pattern = h("input", { id: "pattern", type: "text", spellcheck: "false", autocomplete: "off", oninput: () => update() });
   pattern.value = saved.pattern;
+  const models = h("input", { id: "models", type: "text", inputmode: "url", spellcheck: "false", autocomplete: "off", oninput: () => update() });
+  models.value = saved.models;
   const warning = h("div.notice", {}, h("p")), save = h("button.btn.primary", { type: "submit" }, "Save settings"), language = h("select", { id: "default-language", onchange: () => update() }, languageOptions(saved.language));
-  const changed = () => library.input.value !== saved.library || out.input.value !== saved.out || language.value !== saved.language || pattern.value !== saved.pattern;
+  const changed = () => library.input.value !== saved.library || out.input.value !== saved.out || language.value !== saved.language || pattern.value !== saved.pattern || models.value !== saved.models;
   function update() {
     save.disabled = !changed();
     library.note.textContent = saved.library_missing && library.input.value === saved.library ? "This folder doesn't exist at the moment." : "";
@@ -492,16 +494,19 @@ async function settingsScreen() {
     warning.firstChild.textContent = saved.warning ?? "";
   }
   screen("Settings", [], h("form.narrow", { onsubmit: (event) => { event.preventDefault(); attempt(async () => {
-    saved = await api("/api/settings", "PUT", { library: library.input.value, out: out.input.value, language: language.value, pattern: pattern.value });
+    saved = await api("/api/settings", "PUT", { library: library.input.value, out: out.input.value, language: language.value, pattern: pattern.value, models: models.value });
     langs = await api("/api/languages");
-    library.input.value = saved.library; out.input.value = saved.out; pattern.value = saved.pattern;
+    library.input.value = saved.library; out.input.value = saved.out; pattern.value = saved.pattern; models.value = saved.models;
     update(); toast("Settings saved");
   })(); } }, warning, h("section.card", {}, h("h2", {}, "Folders"), library.row, out.row,
     h("div.setting", {}, h("label", { for: "pattern" }, "Series folder names"), h("div.tools", {}, pattern), example,
       h("p.hint", {}, "{series} is the name of the series and {lang} the language code. A / makes a folder inside another. Saving a change renames the series folders that are already there.")),
     h("p.hint", {}, "If you change the translated folder, files already in the old one stay there: move them yourself if you want to keep them in the list.")),
     h("section.card", {}, h("h2", {}, "Language"), h("div.setting", {}, h("label", { for: "default-language" }, "Translate into"), h("div.tools", {}, language),
-      h("p.hint", {}, `${supported()} A series can have its own language, chosen on its page.`))), save));
+      h("p.hint", {}, `${supported()} A series can have its own language, chosen on its page.`))),
+    h("section.card", {}, h("h2", {}, "Models"), h("div.setting", {}, h("label", { for: "models" }, "Models address"), h("div.tools", {}, models),
+      h("p.hint", {}, "The models that find, read and erase the text are downloaded from here the first time they are needed, about 320 MB in all. No account is needed. The app refuses any file that isn't the one it expects."))),
+    h("p.hint", {}, `These settings are also in ${saved.config}. After editing that file by hand, restart the app.`), save));
   dirty = changed;
   update();
 }

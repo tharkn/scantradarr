@@ -33,7 +33,8 @@ everything else stays on your machine.
 | `translate.py` | does the work; also usable alone, see `python translate.py --help` |
 | `web.py`, `static/` | the web app around it (FastAPI, plain HTML, CSS and JavaScript) |
 | `languages.py` | the languages |
-| `get_models.py` | downloads the models, with their checksums |
+| `config.py` | reads and writes `config.yaml` |
+| `model_files.py` | the models: names, checksums, download |
 | `AGENTS.md` | rules for AI agents that edit this project |
 
 ## Run it on a Mac
@@ -42,7 +43,6 @@ Needs Python 3.13 and [Claude Code](https://claude.com/claude-code), signed in.
 
     python3.13 -m venv .venv
     .venv/bin/pip install -r requirements-dev.txt
-    .venv/bin/python get_models.py
     SCANTRADARR_NO_LOGIN=1 SCANTRADARR_LIBRARY=<english> SCANTRADARR_OUT=<translated> SCANTRADARR_DATA=<data> \
       .venv/bin/uvicorn web:app --host 127.0.0.1 --port 8765
 
@@ -62,10 +62,30 @@ On the command line, name it with `--series "Hell Mode"`.
 
 ## Settings
 
+In `config.yaml`, in the data folder. The app creates it at the first start, and its Settings screen edits the same file:
+
+```yaml
+library: "/media/Mangas"
+translated: "/media/Mangas Translated"
+folder_names: "{series} {lang}"     # gives Hell Mode FR
+language: "fr"
+models_url: "https://scantradarr.s3.fr-par.scw.cloud"
+series:                             # only those with their own language
+  Hell Mode:
+    language: fr
+```
+
+A change made in the app is written at once and keeps your comments. After editing the file by hand, restart the app.
+Change `folder_names` in the app: it also renames the folders that are already there.
+
+Logins, keys and the places of things are environment variables:
+
 | Variable | Meaning |
 | --- | --- |
 | `SCANTRADARR_LIBRARY`, `SCANTRADARR_OUT`, `SCANTRADARR_DATA` | English files (read only), translated files, glossaries + cache + queue. `/library`, `/out`, `/data` in the container |
+| `SCANTRADARR_CONFIG` | another place for `config.yaml` |
 | `SCANTRADARR_PATTERN` | first value of the series folder names; default `{series} {lang}`, e.g. `Hell Mode FR` |
+| `SCANTRADARR_MODELS_URL` | first value of the models address; default: the public bucket of the project |
 | `SCANTRADARR_LANGUAGE` | first value of the language in Settings; default `fr`, the only one for now |
 | `OIDC_ISSUER` | address of your OIDC provider, e.g. `https://sso.example.com` |
 | `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | from your OIDC provider |
@@ -74,9 +94,8 @@ On the command line, name it with `--series "Hell Mode"`.
 | `CLAUDE_CODE_OAUTH_TOKEN` | from `claude setup-token` |
 | `CLAUDE_MODEL` | default `sonnet` |
 
-The two folders, the series folder names and the language can be changed in the app, under Settings; a series can have its own language,
-chosen on its page. These choices are kept in `settings.json` in the data
-folder and win over the variables. In the container, only mounted folders can be chosen.
+`SCANTRADARR_LIBRARY`, `SCANTRADARR_OUT`, `SCANTRADARR_PATTERN`, `SCANTRADARR_LANGUAGE` and `SCANTRADARR_MODELS_URL` only count
+for what `config.yaml` doesn't say, so in practice for the first start. In the container, only mounted folders can be chosen.
 
 The library and the translated folder must be on the same disk and reached through **one** mounted folder
 (for example `/srv/media` as `/media`, with `SCANTRADARR_LIBRARY=/media/Mangas` and `SCANTRADARR_OUT="/media/Mangas Translated"`):
@@ -84,6 +103,11 @@ files already in the right language are hardlinked, and that fails between two s
 
 Without the sign-on settings the app refuses to start. `/healthz` is open, for health checks.
 Sessions last 12 hours; deleting `session_key` in the data folder signs everyone out.
+
+## Models
+
+They are not in the image. The app downloads them into `models/` of the data folder the first time it needs them (about
+320 MB), from public files that need no account, and refuses any file whose checksum is not the one in `model_files.py`.
 
 ## Login
 

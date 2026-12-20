@@ -1,12 +1,11 @@
 """Web app around translate.py: library, queue, page review, glossary.
 
-Settings (environment):
-  SCANTRADARR_LIBRARY, SCANTRADARR_OUT   first values of the two folders in Settings:
-  SCANTRADARR_LIBRARY   folder of series folders with the English CBZ files (read only)
-  SCANTRADARR_OUT       where the translated files go
-  SCANTRADARR_PATTERN   first value of the series folder names in it, "{series} {lang}"
-  SCANTRADARR_LANGUAGE  first value of the language in Settings (fr, the only one for now)
-  SCANTRADARR_DATA      glossaries, cached work, queue
+Settings: config.yaml in the data folder (see config.py), also edited by the Settings screen.
+Environment:
+  SCANTRADARR_DATA      settings, glossaries, cached work, queue, models
+  SCANTRADARR_CONFIG    another place for config.yaml
+  SCANTRADARR_LIBRARY, SCANTRADARR_OUT, SCANTRADARR_PATTERN, SCANTRADARR_LANGUAGE, SCANTRADARR_MODELS_URL
+                        values for the settings that config.yaml doesn't have, so for the first start
   OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, PUBLIC_URL   single sign-on
   OIDC_GROUP      optional: only members of this group may sign in
   SCANTRADARR_NO_LOGIN=1   no sign-on at all, for trying it out on your own computer
@@ -39,18 +38,30 @@ from joserfc.errors import JoseError
 from PIL import Image
 from starlette.middleware.sessions import SessionMiddleware
 
+import config
 import translate as T
 
 HERE = Path(__file__).resolve().parent
-SETTINGS = T.DATA / "settings.json"  # what was chosen in the app; the environment gives the first values
-saved = T.load_json(SETTINGS, {})
-LIBRARY = Path(saved.get("library") or os.environ.get("SCANTRADARR_LIBRARY", "/library")).resolve()
-OUT = Path(saved.get("out") or os.environ.get("SCANTRADARR_OUT", "/out")).resolve()
-LANGUAGE = saved.get("language") or os.environ.get("SCANTRADARR_LANGUAGE", "fr")
-SERIES_LANGUAGE = saved.get("series_language", {})  # series that don't follow LANGUAGE
-if LANGUAGE not in T.LANGUAGES:
-    sys.exit(f"Unknown language {LANGUAGE}. Supported: {', '.join(T.LANGUAGES)}")
-PATTERN = saved.get("pattern") or os.environ.get("SCANTRADARR_PATTERN", "{series} {lang}")  # folders in OUT
+CONFIG = Path(os.environ.get("SCANTRADARR_CONFIG") or T.DATA / "config.yaml")
+try:
+    saved, SERIES_LANGUAGE = config.load(CONFIG)  # SERIES_LANGUAGE: series that don't follow LANGUAGE
+except config.ConfigError as error:
+    sys.exit(str(error))
+
+
+def first(key, variable, default):
+    return saved.get(key) or os.environ.get(variable) or default
+
+
+LIBRARY = Path(first("library", "SCANTRADARR_LIBRARY", "/library")).resolve()
+OUT = Path(first("translated", "SCANTRADARR_OUT", "/out")).resolve()
+PATTERN = first("folder_names", "SCANTRADARR_PATTERN", "{series} {lang}")  # folders in OUT
+LANGUAGE = first("language", "SCANTRADARR_LANGUAGE", "fr")
+MODELS_URL = first("models_url", "SCANTRADARR_MODELS_URL", T.model_files.ADDRESS).rstrip("/")
+os.environ["SCANTRADARR_MODELS_URL"] = MODELS_URL  # for translate.py
+for code in (LANGUAGE, *SERIES_LANGUAGE.values()):
+    if code not in T.LANGUAGES:
+        sys.exit(f"Unknown language {code}. Supported: {', '.join(T.LANGUAGES)}")
 COMMAND = [sys.executable, str(HERE / "translate.py")]
 SESSION_HOURS = 12
 RETRY_MINUTES = 30  # after the Claude plan's limit was hit
@@ -371,17 +382,52 @@ def link_problem():
 def settings():
     return {"library": str(LIBRARY), "out": str(OUT), "library_missing": not LIBRARY.is_dir(),
             "out_missing": not OUT.is_dir(), "warning": link_problem(),
-            "language": LANGUAGE, "pattern": PATTERN}
+            "language": LANGUAGE, "pattern": PATTERN, "models": MODELS_URL, "config": str(CONFIG)}
+
+
+def current():
+    return ({"library": str(LIBRARY), "translated": str(OUT), "folder_names": PATTERN, "language": LANGUAGE,
+             "models_url": MODELS_URL}, dict(SERIES_LANGUAGE))
+
+
+written = current()  # what config.yaml is known to say
+config_lock = threading.Lock()
 
 
 def save_settings():
-    T.save_json(SETTINGS, {"library": str(LIBRARY), "out": str(OUT), "language": LANGUAGE, "pattern": PATTERN, "series_language": SERIES_LANGUAGE})
+    global written
+    now = current()
+    try:
+        config.update(CONFIG, written[0], now[0], written[1], now[1])
+    except (config.ConfigError, OSError) as error:
+        raise HTTPException(500, f"The change could not be written to {CONFIG} ({error}). It is lost when the app restarts.")
+    written = now
+
+
+def check_config():
+    try:
+        config.check_writable(CONFIG)
+    except config.ConfigError as error:
+        raise HTTPException(409, str(error))
 
 
 def known_language(code):
     if code not in T.LANGUAGES:
         raise HTTPException(422, f"Only {', '.join(l['name'] for l in T.LANGUAGES.values())} is supported for now.")
     return code
+
+
+def check_models(address):
+    address = address.strip().rstrip("/")
+    if address == MODELS_URL:
+        return address
+    if not re.fullmatch(r"https?://[^\s?#]+", address):
+        raise HTTPException(422, "Models address: start with https:// or http://.")
+    try:
+        T.model_files.ask(address, "detector.onnx", "HEAD").close()
+    except (OSError, ValueError) as error:
+        raise HTTPException(422, f"Models address: {address}/detector.onnx can't be downloaded ({error}).")
+    return address
 
 
 def check_pattern(text):
@@ -391,6 +437,14 @@ def check_pattern(text):
     if any(not p.strip() or p != p.strip() or p.startswith(".") for p in parts) or re.search(r'[\\:*?"<>|\0]', text):
         raise HTTPException(422, 'Series folder names: no empty or hidden folders, and none of \\ : * ? " < > |')
     return text.strip()
+
+
+try:
+    check_pattern(PATTERN)
+except HTTPException as error:
+    sys.exit(error.detail)
+if not CONFIG.exists():
+    config.create(CONFIG, *current())
 
 
 def rename_folders(pattern):
@@ -613,12 +667,17 @@ def get_settings():
 
 
 @app.put("/api/settings")
-def put_settings(library: str = Body(), out: str = Body(), language: str = Body(), pattern: str = Body()):
-    global LANGUAGE
-    known_language(language)
-    change_folders(library, out, pattern)
-    LANGUAGE = language
-    save_settings()
+def put_settings(library: str = Body(), out: str = Body(), language: str = Body(), pattern: str = Body(),
+                 models: str | None = Body(None)):
+    global LANGUAGE, MODELS_URL
+    with config_lock:
+        check_config()
+        known_language(language)
+        address = MODELS_URL if models is None else check_models(models)
+        change_folders(library, out, pattern)
+        LANGUAGE, MODELS_URL = language, address
+        os.environ["SCANTRADARR_MODELS_URL"] = address
+        save_settings()
     return settings()
 
 
@@ -631,11 +690,13 @@ def get_languages():
 def put_series(series: str = Body(), language: str | None = Body()):
     """The language of one series; null follows the setting again."""
     check_series(series)
-    if language is None:
-        SERIES_LANGUAGE.pop(series, None)
-    else:
-        SERIES_LANGUAGE[series] = known_language(language)
-    save_settings()
+    with config_lock:
+        check_config()
+        if language is None:
+            SERIES_LANGUAGE.pop(series, None)
+        else:
+            SERIES_LANGUAGE[series] = known_language(language)
+        save_settings()
     return {"language": language_of(series), "own_language": series in SERIES_LANGUAGE}
 
 

@@ -4,12 +4,12 @@ __pycache__/
 .DS_Store
 .env
 
-# Downloaded by get_models.py
+# Downloaded by the app
 models/
 
 # Data of the app: text of the manga, glossaries, settings, session key
 work/
 glossary/
 queue.json
-settings.json
+config.yaml
 session_key

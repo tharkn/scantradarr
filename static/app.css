@@ -187,7 +187,7 @@ section > p.dim { margin-bottom: 10px; }
 .setting { margin-bottom: 22px; }
 .setting label { font-weight: 500; }
 .setting .tools { margin: 6px 0; flex-wrap: nowrap; }
-.card + .card, .card + .btn { margin-top: 18px; }
+.card + .card, .card + .btn, .narrow > .hint, .narrow > .hint + .btn { margin-top: 18px; }
 .card .setting:last-child { margin-bottom: 0; }
 dialog { width: min(560px, 92vw); padding: 20px; color: var(--text); background: var(--side); border: 1px solid var(--line); border-radius: 8px; }
 dialog::backdrop { background: rgb(0 0 0 / .65); }

@@ -5,7 +5,6 @@ owner's requests, so this file is the memory between sessions. Update it when a 
 
 ## Commands
 
-    .venv/bin/python get_models.py               # once after cloning
     .venv/bin/python -m pytest tests -q          # a few seconds, no Claude call, no model needed
     .venv/bin/python translate.py FILE.cbz -o OUT --lang fr --series "Name"     # real translation: uses the owner's plan
 
@@ -18,7 +17,7 @@ width (390 px), with no error in the console.
   `@@` followed by JSON; exit code 75 means the Claude plan limit is reached.
 - The queue lives in the web process: one uvicorn worker only.
 - Data folder: `work/<file>/analysis.json` (the reading, shared by all languages), `work/<file>/translation.<lang>.json`,
-  `glossary/<lang>/<series>.json`, `settings.json`, the queue, `session_key`.
+  `glossary/<lang>/<series>.json`, `config.yaml`, the queue, `session_key`, `models/`.
 - Translations go to `<translated folder>/<pattern>/<same file name>`; the default pattern is `{series} {lang}`.
 - The language of a series is its own choice if it has one, otherwise the one in Settings. `language_of()` is the only
   place that decides it.
@@ -31,9 +30,13 @@ width (390 px), with no error in the console.
   of address and the code from `languages.py`.
 - Changing a format in the data folder needs a conversion of what exists: translations cost the owner plan usage.
 - Every path and series name that comes from the browser is checked to stay inside its folder.
+- A setting of the Settings screen lives in `config.yaml`: add it to `config.py` (list and commented template), and write it
+  only through `save_settings()`, which keeps comments and edits made by hand. No secret goes in that file.
 - Every route needs a session except those in `OPEN`. The page policy is `default-src 'self'`: no inline script or
   style, nothing loaded from another site.
 - No build step and no JavaScript framework. Add a dependency only when there is no reasonable way without it.
+- Models are public files on the bucket `scantradarr`, downloaded without a key. A new or changed one is uploaded
+  there first, then its checksum goes in `model_files.py`. Nothing private ever goes on that bucket.
 - Versions are pinned. `onnxruntime-gpu` stays at 1.26.0: later versions need an NVIDIA driver 580 or newer.
 - Texts of the app: plain English, short, saying what to do next. Same for comments, and only where the code can't say it.
 - New behaviour comes with a test. Tests never call Claude or the network.

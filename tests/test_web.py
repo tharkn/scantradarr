@@ -589,3 +589,113 @@ def test_languages_have_their_own_folder(load, tmp_path, monkeypatch):
         assert files(tmp_path / "out") == ["A FR/A - Vol. 03.cbz", "A XX/A - Vol. 03.cbz"]
         assert save_pattern(c, "{lang}/{series}").status_code == 200
         assert files(tmp_path / "out") == ["FR/A/A - Vol. 03.cbz", "XX/A/A - Vol. 03.cbz"], "every language is renamed"
+
+
+# ------------------------------------------------------------------ models
+
+@pytest.fixture
+def store(tmp_path):
+    """A small web server in place of the bucket."""
+    import functools
+    from http.server import SimpleHTTPRequestHandler
+    root = tmp_path / "bucket"
+    root.mkdir()
+    (root / "detector.onnx").write_bytes(b"model")
+
+    class Handler(SimpleHTTPRequestHandler):
+        def log_message(self, *_): pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(root)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield root, f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+
+
+def test_models_are_downloaded_once_and_checked(load, store, tmp_path, monkeypatch):
+    root, address = store
+    T = load(SCANTRADARR_NO_LOGIN="1", SCANTRADARR_MODELS_URL=address).T
+    with pytest.raises(T.Stop, match="not the file the app expects"):
+        T.model_path("detector.onnx")
+    assert not list((tmp_path / "data/models").iterdir()), "nothing wrong or partial is kept"
+    monkeypatch.setitem(T.model_files.MODELS, "detector.onnx", hashlib.sha256(b"model").hexdigest())
+    path = Path(T.model_path("detector.onnx"))
+    assert path == tmp_path / "data/models/detector.onnx" and path.read_bytes() == b"model"
+    path.write_bytes(b"damaged")
+    assert Path(T.model_path("detector.onnx")).read_bytes() == b"model", "a damaged file is downloaded again"
+    (root / "detector.onnx").unlink()
+    assert T.model_path("detector.onnx") == str(path), "no download when it is there"
+    with pytest.raises(T.Stop, match="Could not download"):
+        T.model_path("lama.onnx")
+
+
+def test_models_address_in_settings(load, store, monkeypatch):
+    import os
+    _, address = store
+    monkeypatch.setenv("SCANTRADARR_MODELS_URL", "")
+    web = load(SCANTRADARR_NO_LOGIN="1")
+    with TestClient(web.app) as c:
+        body = {k: v for k, v in c.get("/api/settings").json().items() if k in ("library", "out", "language", "pattern", "models")}
+        assert body["models"] == web.T.model_files.ADDRESS
+        for bad in ("", "ftp://x", "file:///etc", address + "/nothing"):
+            assert c.put("/api/settings", json={**body, "models": bad}).status_code == 422, bad
+        assert c.get("/api/settings").json()["models"] == body["models"]
+        assert c.put("/api/settings", json={**body, "models": address + "/"}).json()["models"] == address
+        assert os.environ["SCANTRADARR_MODELS_URL"] == address, "what translate.py receives"
+    assert load(SCANTRADARR_NO_LOGIN="1").MODELS_URL == address, "kept after a restart"
+
+
+# -------------------------------------------------------------- config.yaml
+
+def test_config_is_created_from_the_environment(load, tmp_path):
+    web = load(SCANTRADARR_NO_LOGIN="1", SCANTRADARR_PATTERN="{lang}/{series}")
+    text = (tmp_path / "data/config.yaml").read_text()
+    assert f'library: "{tmp_path}/lib"' in text and 'folder_names: "{lang}/{series}"' in text and "# Where your manga are" in text
+    assert "\nseries:" not in text
+    web = load(SCANTRADARR_NO_LOGIN="1", SCANTRADARR_PATTERN="{series} {lang}")
+    assert web.PATTERN == "{lang}/{series}", "the file wins"
+    assert (tmp_path / "data/config.yaml").read_text() == text
+
+
+def test_config_fills_settings_and_follows_the_app(load, tmp_path):
+    path = tmp_path / "data/config.yaml"
+    path.parent.mkdir()
+    path.write_text("# mine\nlanguage: fr   # why not\nfolder_names: '[{lang}] {series}'\nseries:\n  # a number is a name too\n  86:\n    language: fr\n")
+    web = load(SCANTRADARR_NO_LOGIN="1")
+    with TestClient(web.app) as c:
+        seen = c.get("/api/settings").json()
+        assert seen["pattern"] == "[{lang}] {series}" and seen["config"] == str(path) and web.language_of("86") == "fr" and web.SERIES_LANGUAGE == {"86": "fr"}
+        path.write_text(path.read_text() + f"translated: {tmp_path}/by-hand\n")  # edited while the app runs
+        c.put("/api/series", json={"series": "A", "language": "fr"})
+        assert save_pattern(c, "{series} ({lang})").status_code == 200
+        text = path.read_text()
+        assert "# mine" in text and "language: fr   # why not" in text and "# a number is a name too" in text
+        assert 'folder_names: "{series} ({lang})"' in text and "  A:\n    language: fr\n" in text
+        assert f"translated: {tmp_path}/by-hand" in text, "an edit made by hand is kept"
+        c.put("/api/series", json={"series": "A", "language": None})
+        assert "  A:" not in path.read_text() and "86:" in path.read_text()
+    web = load(SCANTRADARR_NO_LOGIN="1")
+    assert str(web.OUT) == f"{tmp_path}/by-hand" and web.PATTERN == "{series} ({lang})" and web.SERIES_LANGUAGE == {"86": "fr"}
+
+
+@pytest.mark.parametrize("text, words", [("folder_names: {series} {lang}", "needs quotes"), ("langage: fr", "unknown setting langage"), ("language: xx", "Unknown language xx"),
+                                         ("language: 3", "must be text"), ("- a", "one setting per line"), ("series: [A]", "under series"), ("folder_names: 'x'", "use both"), ("series: {A: {language: xx}}", "Unknown language xx")])
+def test_wrong_config_stops_the_app_with_a_reason(load, tmp_path, text, words):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data/config.yaml").write_text(text)
+    with pytest.raises(SystemExit, match=words):
+        load(SCANTRADARR_NO_LOGIN="1")
+    assert (tmp_path / "data/config.yaml").read_text() == text
+
+
+def test_broken_or_read_only_config_changes_nothing(client, done, tmp_path):
+    path, before = tmp_path / "data/config.yaml", files(tmp_path / "out")
+    text = path.read_text()
+    path.write_text("a: b: c")
+    assert save_pattern(client, "{lang}/{series}").status_code == 409
+    path.write_text(text)
+    path.chmod(0o444)
+    reply = save_pattern(client, "{lang}/{series}")
+    assert reply.status_code == 409 and "read-only" in reply.json()["detail"]
+    assert client.put("/api/series", json={"series": "A", "language": "fr"}).status_code == 409
+    path.chmod(0o644)
+    assert files(tmp_path / "out") == before and path.read_text() == text and not client.web.SERIES_LANGUAGE
