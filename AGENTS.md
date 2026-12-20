@@ -1,6 +1,7 @@
 # Scantradarr: rules for AI agents
 
-Read `README.md` first: what the app does, its settings, how to run it. This project is written by AI agents from the
+Read `README.md` first, then the wiki: what the app does, its settings, how to run it. The wiki is its own git repository,
+`scantradarr.wiki`, cloned next to this one. This project is written by AI agents from the
 owner's requests, so this file is the memory between sessions. Update it when a rule changes.
 
 ## Commands
@@ -8,7 +9,7 @@ owner's requests, so this file is the memory between sessions. Update it when a 
     .venv/bin/python -m pytest tests -q          # a few seconds, no Claude call, no model needed
     .venv/bin/python translate.py FILE.cbz -o OUT --lang fr --series "Name"     # real translation: uses the owner's plan
 
-`README.md` shows how to run the web app locally. Check every screen you change in a real browser, at desktop and phone
+The wiki's Installation page shows how to run the web app locally. Check every screen you change in a real browser, at desktop and phone
 width (390 px), with no error in the console.
 
 ## How it fits together
@@ -34,7 +35,7 @@ width (390 px), with no error in the console.
 - "Translate again" in Review is the one request to Claude made by the web process itself (`T.retranslate()`). It saves
   nothing: only the user's save does.
 - Metrics (`metrics.py`): on their own port, without login, so never a name of a series or a file in them. `translate.py` sends
-  counters with `metrics.report()`. A new metric goes in `HELP`, in `prepare()` if it is a counter, and in `README.md`.
+  counters with `metrics.report()`. A new metric goes in `HELP`, in `prepare()` if it is a counter, and in the wiki's Metrics page.
 
 ## Rules
 
@@ -62,6 +63,7 @@ width (390 px), with no error in the console.
 
 - Never commit models, manga pages or text, glossaries, or secrets (`.gitignore` covers the usual places).
 - No `Co-Authored-By` or other attribution lines in commits.
+- A change in what the user sees, a setting or a variable updates its wiki page. `README.md` stays a short overview.
 - Commit or push only when the owner asks. A push to `main` publishes a new `latest` image.
 - A release is `vX.Y.Z` on a commit of `main`; `release.yml` tags its image with the same name. Its notes give that tag,
   never `latest`.
