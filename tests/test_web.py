@@ -161,6 +161,13 @@ def state(client, rel):
     return next((i["state"] for i in client.get("/api/queue").json()["items"] if i["path"] == rel), None)
 
 
+def test_screens_have_their_own_address(client):
+    page = client.get("/").text
+    for url in ("/check", "/activity", "/activity/history", "/settings", "/settings/schedule", "/series/Hell%20Mode", "/series/A/glossary", "/review/A%2Fb.cbz/1"):
+        assert client.get(url).text == page, url
+    assert client.get("/nothing-here").status_code == 404
+
+
 # ---------------------------------------------------------------- sign-on
 
 @pytest.fixture

@@ -94,7 +94,7 @@ const attempt = (action) => async (event) => {
 };
 const count = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
 const q = encodeURIComponent;
-const reviewLink = (path, page = 1, line = "") => `#/review/${q(path)}/${page}${line && `/${q(line)}`}`;
+const reviewLink = (path, page = 1, line = "") => `/review/${q(path)}/${page}${line && `/${q(line)}`}`;
 
 function every(seconds, action) {
   let busy = false; // a request that waits for the server must not pile up
@@ -109,7 +109,7 @@ function every(seconds, action) {
 const iconButton = (name, label, props) => h(props.href ? "a.btn.small" : "button.btn.small", { title: label, "aria-label": label, ...props }, icon(name));
 const pill = (text, colour) => h(`span.pill.${colour}`, {}, text);
 const size = (bytes) => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : bytes >= 1e6 ? `${Math.round(bytes / 1e6)} MB` : `${Math.max(1, Math.round(bytes / 1e3))} kB`;
-const seriesLink = (name) => `#/series/${q(name)}`;
+const seriesLink = (name) => `/series/${q(name)}`;
 const coverOf = (name) => `/api/cover?series=${q(name)}`;
 const empty = (name, title, ...hint) => h("div.empty", {}, icon(name), h("h2", {}, title), h("p", {}, ...hint));
 
@@ -160,7 +160,7 @@ async function libraryScreen() {
       return s.name.toLowerCase().includes(filter) && (show === "all" || (show === "done") === (done === s.files.length && done > 0));
     });
     total.textContent = shown.length === series.length ? "" : `${shown.length} of ${series.length}`;
-    if (!series.length) return grid.replaceChildren(empty("library", "No CBZ files found", "Choose the folder that holds your series in ", h("a", { href: "#/settings" }, "Settings"), "."));
+    if (!series.length) return grid.replaceChildren(empty("library", "No CBZ files found", "Choose the folder that holds your series in ", h("a", { href: "/settings" }, "Settings"), "."));
     if (!shown.length) return grid.replaceChildren(empty("library", "No matches", "No series fits this search."));
     grid.replaceChildren(...shown.map((s) => {
       const done = s.files.filter((f) => f.translated).length, bar = h("i");
@@ -184,7 +184,7 @@ async function libraryScreen() {
 
 // ----------------------------------------------------------------- series
 
-const backToLibrary = () => h("a.btn", { href: "#/" }, icon("back"), "Library");
+const backToLibrary = () => h("a.btn", { href: "/" }, icon("back"), "Library");
 
 /* Cover, progress, language and the two tabs, shared by the files and the glossary of a series. */
 function banner(name, tab) {
@@ -201,7 +201,7 @@ function banner(name, tab) {
     const on = automatic.checked;
     try { await api("/api/series/automatic", "PUT", { series: name, automatic: on }); } catch (error) { automatic.checked = !on; throw error; }
     toast(on ? "This series is translated automatically" : "This series is only translated when you ask");
-  }) }), schedule = h("a", { href: "#/settings" });
+  }) }), schedule = h("a", { href: "/settings" });
   const link = (key, icons, text, to) => h("a", { href: to, "aria-current": key === tab && "page" }, icon(icons), text);
   return {
     node: h("div.head", {},
@@ -346,10 +346,10 @@ async function activityScreen(tab) {
     const until = queue.paused?.until && new Date(queue.paused.until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     const auto = queue.automatic;
     body.replaceChildren(...[
-      !history && auto.enabled && h("p.dim.plan", {}, auto.now ? `Automatic translation is on until ${auto.until}: ${auto.done} of ${count(auto.files, "file")} done. ` : `Automatic translation starts at ${auto.from}, for up to ${count(auto.files, "file")}. `, h("a", { href: "#/settings" }, "Change the schedule")),
+      !history && auto.enabled && h("p.dim.plan", {}, auto.now ? `Automatic translation is on until ${auto.until}: ${auto.done} of ${count(auto.files, "file")} done. ` : `Automatic translation starts at ${auto.from}, for up to ${count(auto.files, "file")}. `, h("a", { href: "/settings" }, "Change the schedule")),
       queue.paused && h("div.notice", {}, h("p", {}, h("strong", {}, "The queue is paused. "), queue.paused.message, until ? ` It tries again at ${until}.` : " Fix this, then resume."), h("button.btn", { onclick: act("/api/queue/resume", "POST") }, "Resume now")),
       items.length ? h("table.files", {}, h("thead", {}, h("tr", {}, h("th", {}, "Title"), h("th.status", {}, "Status"), h(history ? "th.when" : "th.bar", {}, history ? "Finished" : "Progress"), h("th.acts", {}))), h("tbody", {}, items.flatMap(rows)))
-        : history ? empty("activity", "No history yet", "Finished translations show up here.") : empty("activity", "The queue is empty", "Pick volumes or chapters in the ", h("a", { href: "#/" }, "library"), "."),
+        : history ? empty("activity", "No history yet", "Finished translations show up here.") : empty("activity", "The queue is empty", "Pick volumes or chapters in the ", h("a", { href: "/" }, "library"), "."),
     ].filter(Boolean));
     if (focus) body.querySelector(`[aria-label="${CSS.escape(focus)}"]`)?.focus();
   }
@@ -385,7 +385,7 @@ async function checkScreen() {
   function draw() {
     const files = data.files.map((f) => ({ ...f, lines: f.lines.filter((l) => !kind.value || l.problems.some((p) => p.kind === kind.value)) })).filter((f) => f.lines.length);
     body.replaceChildren(...[
-      !kind.value && data.stopped && h("div.notice", {}, h("p", {}, h("strong", {}, "The queue is stopped. "), data.stopped), h("a.btn", { href: "#/activity" }, "Open the queue")),
+      !kind.value && data.stopped && h("div.notice", {}, h("p", {}, h("strong", {}, "The queue is stopped. "), data.stopped), h("a.btn", { href: "/activity" }, "Open the queue")),
       !kind.value && data.failed.length > 0 && h("section", {}, h("h2.group", {}, "Failed"), h("table.files", {}, h("tbody", {}, data.failed.map((i) => h("tr", {},
         h("td", {}, `${i.series} ${i.label}`, h("div.problem", {}, i.message)),
         h("td.decide", {}, h("div", {}, h("button.btn.small", { onclick: attempt(async () => { showCount(await api("/api/queue", "POST", { paths: [i.path], redraw: !!i.redraw })); await load(); toast("Added to the queue"); }) }, "Try again"),
@@ -428,7 +428,7 @@ async function glossaryScreen(name) {
     const { terms: all, address: pairs, notes: advice } = data.shared, mine = new Set(Object.keys(data.terms).map((t) => t.toLowerCase()));
     if (!Object.keys(all).length && !Object.keys(pairs).length && !advice.length) return null;
     return h("details.shared", {}, h("summary", {}, `Also followed: ${count(Object.keys(all).length, "term")}, ${count(advice.length, "style note")} from the glossary of all series`),
-      h("p.hint", {}, "A term or pair of the same name here replaces it. Edit them in ", h("a", { href: "#/settings/glossary" }, "the glossary of all series"), "."),
+      h("p.hint", {}, "A term or pair of the same name here replaces it. Edit them in ", h("a", { href: "/settings/glossary" }, "the glossary of all series"), "."),
       advice.map((n) => h("p.note", {}, n)),
       h("table.files", {}, h("tbody", {}, Object.entries(all).map(([en, fr]) => h("tr", { class: mine.has(en.toLowerCase()) ? "replaced" : "" }, h("td", {}, en), h("td", {}, fr))))),
       Object.keys(pairs).length > 0 && h("table.files", {}, h("tbody", {}, Object.entries(pairs).map(([pair, form]) => h("tr", {}, h("td", {}, pair.replace(" -> ", " to ")), h("td", {}, form))))));
@@ -486,7 +486,7 @@ async function reviewScreen(path, number, asked) {
   let data = await api(`/api/review?path=${q(path)}`), edits = {}, on = null;
   const at = Math.min(Math.max(1, number), data.pages.length) - 1, page = data.pages[at];
   const image = (side) => `/api/page?path=${q(path)}&name=${q(page.name)}&side=${side}&v=${data.version}`;
-  const go = (n) => { location.hash = reviewLink(path, n); };
+  const go = (n) => { navigate(reviewLink(path, n)); };
   dirty = () => Object.keys(edits).length > 0;
 
   const sheets = { original: h("div.sheet.original"), translated: h("div.sheet") }, list = h("div.lines");
@@ -720,7 +720,7 @@ const settingsPages = [["", "General"], ["schedule", "Schedule"], ["glossary", "
 
 /* The settings are in four subpages, each with its own save button. */
 function settingsTabs(page) {
-  return h("div.head", {}, h("div.tabs", {}, settingsPages.map(([key, name]) => h("a", { href: key ? `#/settings/${key}` : "#/settings", "aria-current": key === page && "page" }, name))));
+  return h("div.head", {}, h("div.tabs", {}, settingsPages.map(([key, name]) => h("a", { href: key ? `/settings/${key}` : "/settings", "aria-current": key === page && "page" }, name))));
 }
 
 async function settingsScreen(page) {
@@ -811,15 +811,19 @@ document.addEventListener("keydown", (event) => {
 });
 document.addEventListener("keydown", (event) => { if (event.key === "Escape" && phone.matches && !menuLinks.hidden) { openMenu(false); menu.focus(); } });
 
-let current = location.hash;
+function navigate(to) {
+  if (to !== location.pathname) history.pushState(null, "", to);
+  route();
+}
+let current = location.pathname;
 async function route(again = false) {
-  if (again !== true && location.hash === current && view.childElementCount) return;
-  if (dirty() && !confirm("Leave without saving your changes?")) { history.replaceState(null, "", current || "#/"); return; }
-  current = location.hash;
+  if (again !== true && location.pathname === current && view.childElementCount) return;
+  if (dirty() && !confirm("Leave without saving your changes?")) { history.replaceState(null, "", current); return; }
+  current = location.pathname;
   dirty = () => false;
   if (outdated) return location.reload();
   leave?.(); leave = null;
-  const [tab = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  const [tab = "", ...rest] = location.pathname.slice(1).split("/").map(decodeURIComponent);
   const here = tab === "activity" ? (rest[0] === "history" ? "history" : "queue") : ["", "review", "series"].includes(tab) ? "library" : tab;
   menu.classList.toggle("here", tab === "activity");
   if (phone.matches) openMenu(false); else if (tab === "activity") openMenu(true);
@@ -832,11 +836,17 @@ async function route(again = false) {
     if (asked === current) leave = stop; else stop?.();
     document.title = `${view.querySelector("h1").textContent || rest[0] || "Scantradarr"} - Scantradarr`;
   } catch (error) {
-    screen("", [], empty("library", error.message, h("a", { href: "#/" }, "Back to the library")));
+    screen("", [], empty("library", error.message, h("a", { href: "/" }, "Back to the library")));
   }
 }
 
-addEventListener("hashchange", route);
+addEventListener("popstate", route);
+document.addEventListener("click", (event) => {
+  const link = event.target.closest("a[href^='/']");
+  if (!link || event.defaultPrevented || event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || link.target || link.hasAttribute("download") || /^\/(api|logout|login)\b/.test(link.getAttribute("href"))) return;
+  event.preventDefault();
+  navigate(link.getAttribute("href"));
+});
 addEventListener("beforeunload", (event) => { if (dirty()) event.preventDefault(); });
 const me = await api("/api/me");
 langs = await api("/api/languages");
@@ -844,7 +854,7 @@ if (me.login) document.getElementById("me").append(me.name, h("button.btn", { on
 for (const name of ["library", "check", "settings"]) document.querySelector(`nav [data-tab=${name}]`).prepend(icon(name));
 menu.prepend(icon("activity"));
 menu.append(icon("next"));
-if (!location.hash) history.replaceState(null, "", "#/"), (current = "#/");
+if (location.hash.startsWith("#/")) history.replaceState(null, "", location.hash.slice(1)), (current = "");
 api("/api/queue").then(showCount).catch(() => {});
 const countChecks = () => api("/api/attention").then(showChecks);
 countChecks().catch(() => {});

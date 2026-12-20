@@ -1317,4 +1317,16 @@ def change_glossary(book, terms, address, notes):
     return book
 
 
+@app.get("/")
+@app.get("/check")
+@app.get("/activity")
+@app.get("/activity/history")
+@app.get("/settings")
+@app.get("/settings/{page}")
+@app.get("/series/{name:path}")
+@app.get("/review/{path:path}")
+def page():
+    return FileResponse(HERE / "static" / "index.html")
+
+
 app.mount("/", StaticFiles(directory=HERE / "static", html=True))

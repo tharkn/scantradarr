@@ -22,10 +22,10 @@ if not series:
     sys.exit("The library needs a series with a translated file.")
 translated = next(f for f in series["files"] if f["translated"] and not f.get("linked"))
 quoted = urllib.parse.quote(series["name"], safe="")
-SCREENS = [("library", "#/"), ("series", f"#/series/{quoted}"), ("series-glossary", f"#/series/{quoted}/glossary"),
-           ("review", f"#/review/{urllib.parse.quote(translated['path'], safe="")}/1"), ("check", "#/check"), ("queue", "#/activity"),
-           ("history", "#/activity/history"), ("settings", "#/settings"), ("settings-schedule", "#/settings/schedule"),
-           ("settings-glossary", "#/settings/glossary"), ("settings-database", "#/settings/database")]
+SCREENS = [("library", "/"), ("series", f"/series/{quoted}"), ("series-glossary", f"/series/{quoted}/glossary"),
+           ("review", f"/review/{urllib.parse.quote(translated['path'], safe="")}/1"), ("check", "/check"), ("queue", "/activity"),
+           ("history", "/activity/history"), ("settings", "/settings"), ("settings-schedule", "/settings/schedule"),
+           ("settings-glossary", "/settings/glossary"), ("settings-database", "/settings/database")]
 
 with sync_playwright() as p:
     browser, problems = p.chromium.launch(), []
@@ -37,7 +37,7 @@ with sync_playwright() as p:
         page.on("console", lambda message: message.type == "error" and errors.append(message.text))
         for name, address in SCREENS:
             errors.clear()
-            page.goto(f"{base}/{address}")
+            page.goto(base + address)
             page.reload()
             page.wait_for_timeout(1200)
             if name == "series-glossary" and page.locator("details.shared summary").count():
