@@ -14,6 +14,7 @@ const shapes = {
   edit: "M4 20l1-4L16 5l3 3L8 19zM14 7l3 3", translate: "M3 6h10M8 3v3M5 6c1 4 4 7 7 8M11 6c-1 4-4 7-8 8M12 21l4.5-11L21 21M13.6 17h5.8",
   settings: "M4 7h9M19 7h1M4 17h1M11 17h9M16 4.500a2.500 2.500 0 1 0 0 5a2.500 2.500 0 1 0 0-5M8 14.500a2.500 2.500 0 1 0 0 5a2.500 2.500 0 1 0 0-5",
   folder: "M3 6h6l2 2.500h10V19H3z",
+  draw: "M20 4l-9 9M13 7l4 4M8 13c-2 0-3 1.600-3 3.500 0 1.500-1 2.500-2 3 4 1 8 0 8-3.500 0-1.700-1.300-3-3-3z",
   log: "M5 6h14M5 12h14M5 18h9", check: "M12 3.500l9.500 16.500h-19zM12 10v4.500M12 17.300v.2",
 };
 function icon(name) {
@@ -225,6 +226,8 @@ async function seriesScreen(name) {
   let last = null, series, queue, snapshot = "";
   const body = h("div"), bar = h("div.selection", { hidden: true }), top = banner(name, "files"), rest = h("button.btn", { onclick: () => { series.files.filter((f) => ["todo", "failed"].includes(state(f))).forEach((f) => picked.add(f.path)); draw(); } });
   const state = (file) => stateOf(file, queue);
+  const drawable = () => series.files.filter((f) => state(f) === "done"); // translated here, and not in the queue
+  const redrawAll = h("button.btn", { onclick: (e) => redrawn(drawable())(e) }, icon("draw"), "Redraw all");
 
   const add = (files, redo = false, redraw = false) => attempt(async () => {
     queue = await api("/api/queue", "POST", { paths: files.map((f) => f.path), redo, redraw });
@@ -234,7 +237,7 @@ async function seriesScreen(name) {
   });
   const again = (files) => (event) => confirm(`Translate ${count(files.length, "file")} from scratch, even if already in ${languageName(series.language)}? This replaces your corrections and uses your Claude plan.`) && add(files, true)(event);
 
-  const redrawn = (files) => (event) => confirm(`Draw the pages of ${count(files.length, "file")} again? The translation and your corrections are kept, Claude is not used, and their To check lines start over.`) && add(files, false, true)(event);
+  const redrawn = (files) => (event) => confirm(`Draw the pages of ${files.length === 1 ? files[0].label : count(files.length, "file")} again? The translation and your corrections are kept, Claude is not used, and their To check lines start over.`) && add(files, false, true)(event);
 
   function pick(files, index, shift) {
     const on = !picked.has(files[index].path), from = shift && last !== null && last.group === files[0].volume ? last.index : index;
@@ -256,7 +259,7 @@ async function seriesScreen(name) {
             h("td.tick", {}, h("input", { type: "checkbox", "data-key": f.path, "aria-label": `Select ${f.label}`, checked: picked.has(f.path), disabled: busy, onclick: (e) => pick(files, i, e.shiftKey) })),
             h("td", {}, now === "done" ? h("a", { href: reviewLink(f.path) }, f.label) : f.label), h("td.size.dim", {}, size(f.size)), h("td.status", {}, pill(...pills[now])),
             h("td.acts", {}, h("div", {},
-              now === "done" && [iconButton("edit", `Review ${f.label}`, { href: reviewLink(f.path) }), iconButton("download", `Download ${f.label}`, { href: `/api/download?path=${q(f.path)}` })],
+              now === "done" && [iconButton("edit", `Review ${f.label}`, { href: reviewLink(f.path) }), iconButton("draw", `Redraw ${f.label}`, { onclick: redrawn([f]) }), iconButton("download", `Download ${f.label}`, { href: `/api/download?path=${q(f.path)}` })],
               now === "linked" && iconButton("download", `Download ${f.label}`, { href: `/api/download?path=${q(f.path)}` }),
               (now === "todo" || now === "failed") && iconButton("translate", `Translate ${f.label}`, { onclick: add([f]) }))));
         }))));
@@ -268,6 +271,7 @@ async function seriesScreen(name) {
     top.update(series);
     rest.hidden = !left;
     rest.textContent = `Select ${left} not translated`;
+    redrawAll.hidden = !drawable().length;
     body.replaceChildren(...[table("Volumes", files.filter((f) => f.volume)), table("Chapters", files.filter((f) => !f.volume)),
       orphans.length > 0 && h("section", {}, h("h2.group", {}, "English version gone"),
         h("p.dim", {}, "These were usually merged into a volume. Their translation is reused when you translate that volume."),
@@ -280,7 +284,7 @@ async function seriesScreen(name) {
     bar.hidden = !chosen.length;
     bar.replaceChildren(...[h("p", {}, `${count(chosen.length, "file")} selected (${size(chosen.reduce((sum, f) => sum + f.size, 0))})`),
       h("button.btn", { onclick: () => { picked.clear(); draw(); } }, "Clear selection"),
-      drawn.length > 0 && h("button.btn", { onclick: redrawn(drawn) }, icon("edit"), `Redraw ${count(drawn.length, "file")}`),
+      drawn.length > 0 && h("button.btn", { onclick: redrawn(drawn) }, icon("draw"), `Redraw ${count(drawn.length, "file")}`),
       redo.length > 0 && h("button.btn", { onclick: again(redo) }, icon("redo"), redo.some((f) => f.linked) ? `Translate ${redo.length} anyway` : `Translate ${redo.length} again`),
       todo.length > 0 && h("button.btn.primary", { onclick: add(todo) }, icon("translate"), `Translate ${count(todo.length, "file")}`)].filter(Boolean));
   }
@@ -294,7 +298,7 @@ async function seriesScreen(name) {
     if (key !== snapshot) { snapshot = key; series = mine; queue = now; draw(); }
   }
   await load();
-  screen("", [backToLibrary(), h("span.gap"), rest], top.node,
+  screen("", [backToLibrary(), h("span.gap"), redrawAll, rest], top.node,
     body, bar);
   return every(5, load);
 }
