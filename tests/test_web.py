@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -310,6 +311,100 @@ def test_restart_keeps_the_queue(load, tmp_path):
         until(lambda: state(c, "A/slow.cbz") == "running" and web.queue.process)
     saved = load(SCANTRADARR_NO_LOGIN="1").queue.items
     assert [(i["path"], i["state"]) for i in saved] == [("A/slow.cbz", "waiting"), ("A/A - Ch. 0001.cbz", "waiting")]
+
+
+# -------------------------------------------------------------- schedule
+
+ALWAYS = {"enabled": True, "from": "00:00", "until": "23:59", "files": 2, "series": "all"}
+
+
+@pytest.fixture
+def scheduled(load, tmp_path, monkeypatch):
+    web = load(SCANTRADARR_NO_LOGIN="1")
+    web.SETTLED_SECONDS = 0
+    monkeypatch.setattr(web, "night", lambda now=None: web.today if web.AUTOMATIC["enabled"] else None)
+    web.today = "2030-01-01"
+    with TestClient(web.app) as c:
+        c.web = web
+        yield c
+
+
+def ready(c):
+    return sorted(f["path"] for s in c.get("/api/library").json() for f in s["files"] if f["translated"])
+
+
+def settle(c):
+    """Until the schedule has nothing more to do now."""
+    until(lambda: c.web.queue.look_after or not c.web.queue.automatic_left() and not any(i["state"] in ("waiting", "running") for i in c.web.queue.items))
+
+
+def test_period(load):
+    web, at = load(SCANTRADARR_NO_LOGIN="1"), lambda text: datetime.fromisoformat(f"2030-01-05T{text}")
+    assert web.night(at("02:00")) is None, "off by default"
+    web.AUTOMATIC = {**ALWAYS, "from": "01:00", "until": "07:00"}
+    assert [web.night(at(t)) for t in ("00:59", "01:00", "06:59", "07:00")] == [None, "2030-01-05", "2030-01-05", None]
+    web.AUTOMATIC = {**ALWAYS, "from": "22:00", "until": "06:00"}
+    assert [web.night(at(t)) for t in ("21:59", "22:00", "05:59", "06:00")] == [None, "2030-01-05", "2030-01-04", None]
+
+
+def test_schedule_stops_at_its_limit(scheduled, load, tmp_path):
+    for name in ("B/B - Ch. 0001", "B/linked", "B/broken"):
+        cbz(tmp_path / f"lib/{name}.cbz")
+    c = scheduled
+    assert c.put("/api/automatic", json=ALWAYS).json()["automatic"] == ALWAYS
+    settle(c)
+    assert ready(c) == ["A/A - Vol. 03.cbz", "B/B - Ch. 0001.cbz"], "the series take turns"
+    assert c.get("/api/queue").json()["automatic"]["done"] == 2
+    again = load(SCANTRADARR_NO_LOGIN="1")
+    assert again.queue.tonight["done"] == 2 and again.AUTOMATIC == ALWAYS, "a restart doesn't give more"
+    c.web.today = "2030-01-02"
+    c.web.queue.look_again()
+    until(lambda: c.web.queue.tonight["done"] == 2 and c.web.queue.tonight["night"] == "2030-01-02")
+    c.web.today = "2030-01-03"
+    c.web.queue.look_again()
+    until(lambda: c.web.queue.tonight["night"] == "2030-01-03" and c.web.queue.look_after)
+    assert ready(c) == ["A/A - Ch. 0001.cbz", "A/A - Ch. 0002.5.cbz", "A/A - Vol. 03.cbz", "B/B - Ch. 0001.cbz", "B/linked.cbz"]
+    assert c.web.queue.tonight["done"] < 2 and state(c, "B/broken.cbz") == "failed", "links don't count, and a failure is not repeated"
+
+
+def test_only_chosen_series(scheduled, tmp_path):
+    cbz(tmp_path / "lib/B/B - Ch. 0001.cbz")
+    c, text = scheduled, lambda: (tmp_path / "data/config.yaml").read_text()
+    c.put("/api/automatic", json={**ALWAYS, "files": 9, "series": "chosen"})
+    until(lambda: c.web.queue.look_after)
+    assert ready(c) == []
+    assert c.put("/api/series/automatic", json={"series": "B", "automatic": True}).json() == {"automatic": True}
+    until(lambda: ready(c) == ["B/B - Ch. 0001.cbz"])
+    assert "  B:\n    automatic: true\n" in text() and 'from: "00:00"' in text()
+    c.put("/api/series", json={"series": "B", "language": "fr"})
+    c.put("/api/series/automatic", json={"series": "B", "automatic": False})
+    assert "  B:\n    language: fr\n" in text() and "automatic: true" not in text().split("\nseries:")[1]
+    assert c.put("/api/series/automatic", json={"series": "..", "automatic": True}).status_code == 404
+    for bad in ({"from": "25:00"}, {"until": "00:00"}, {"files": 0}, {"series": "some"}):
+        assert c.put("/api/automatic", json={**ALWAYS, **bad}).status_code == 422, bad
+
+
+def test_schedule_gives_way(scheduled, tmp_path):
+    (tmp_path / "lib/A/A - Vol. 03.cbz").rename(tmp_path / "lib/A/slow - Vol. 03.cbz")
+    c, slow = scheduled, "A/slow - Vol. 03.cbz"
+    c.put("/api/automatic", json=ALWAYS)
+    until(lambda: state(c, slow) == "running")
+    item = next(i for i in c.get("/api/queue").json()["items"] if i["path"] == slow)
+    c.delete(f"/api/queue/{item['id']}")
+    until(lambda: len(ready(c)) == 2)
+    assert state(c, slow) is None, "what you stop does not come back"
+    c.web.today = None
+    c.web.queue.add([slow], automatic=True)
+    until(lambda: state(c, slow) is None)
+    c.web.today = "2030-01-01"
+
+
+def test_files_being_copied_wait(load, tmp_path):
+    web = load(SCANTRADARR_NO_LOGIN="1")
+    web.AUTOMATIC = ALWAYS
+    assert web.next_automatic(set(), "") is None
+    os.utime(tmp_path / "lib/A/A - Ch. 0001.cbz", (1, 1))
+    assert web.next_automatic(set(), "") == "A/A - Ch. 0001.cbz" and web.next_automatic({"A/A - Ch. 0001.cbz"}, "") is None
 
 
 # ------------------------------------------------------ review and glossary
@@ -762,7 +857,7 @@ def test_config_fills_settings_and_follows_the_app(load, tmp_path):
 
 
 @pytest.mark.parametrize("text, words", [("translated: {a} {b}", "needs quotes"), ("langage: fr", "unknown setting langage"), ("language: xx", "Unknown language xx"),
-                                         ("language: 3", "must be text"), ("- a", "one setting per line"), ("series: [A]", "under series"), ("series: {A: {language: xx}}", "Unknown language xx")])
+                                         ("language: 3", "must be text"), ("- a", "one setting per line"), ("series: [A]", "under series"), ("series: {A: {language: xx}}", "Unknown language xx"), ("automatic: {files: 0}", "from 1 to 1000"), ("automatic: {from: 1}", "times between quotes")])
 def test_wrong_config_stops_the_app_with_a_reason(load, tmp_path, text, words):
     (tmp_path / "data").mkdir()
     (tmp_path / "data/config.yaml").write_text(text)

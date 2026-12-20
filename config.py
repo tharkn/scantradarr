@@ -5,6 +5,7 @@ comments, and edits made by hand in the meantime, are kept."""
 
 import io
 import os
+import re
 
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
@@ -12,6 +13,8 @@ from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
 TEXTS = ("library", "translated", "language", "models_url")
 POSTGRES = {"host": None, "port": 5432, "database": "scantradarr", "user": "scantradarr", "password": None}
+AUTOMATIC = {"enabled": False, "from": "01:00", "until": "07:00", "files": 10, "series": "chosen"}
+SERIES = ("language", "automatic")
 TEMPLATE = """\
 # Settings of Scantradarr. They can also be changed in the app, which then updates this file.
 # After editing it by hand, restart the app.
@@ -40,10 +43,20 @@ models_url:
 #   user: scantradarr
 #   password: "secret"
 
-# Series with their own language:
+# Translate by itself, every day between two times, up to a number of files a day. Files already in the right language don't
+# count. series: "chosen" for those with automatic: true below, or "all" for every series except those with automatic: false.
+# automatic:
+#   enabled: true
+#   from: "01:00"
+#   until: "07:00"
+#   files: 10
+#   series: chosen
+
+# Series with their own choices:
 # series:
 #   Hell Mode:
 #     language: fr
+#     automatic: true
 """
 
 
@@ -76,13 +89,16 @@ def read(path):
     for key, value in data.items():
         if key == "series":
             if value is not None and not (isinstance(value, dict) and all(
-                    v is None or isinstance(v, dict) and set(v) <= {"language"} and isinstance(v.get("language", ""), str)
-                    for v in value.values())):
-                raise ConfigError(f"{path}: under series, write the name of each series, then its language below it.")
+                    v is None or isinstance(v, dict) and set(v) <= set(SERIES) and isinstance(v.get("language", ""), str)
+                    and isinstance(v.get("automatic", True), bool) for v in value.values())):
+                raise ConfigError(f"{path}: under series, write the name of each series, then below it language: fr "
+                                  "or automatic: true.")
+        elif key == "automatic":
+            check_automatic(path, value)
         elif key == "postgres":
             check_postgres(path, value)
         elif key not in TEXTS:
-            raise ConfigError(f"{path}: unknown setting {key}. Settings: {', '.join(TEXTS)}, postgres, series.")
+            raise ConfigError(f"{path}: unknown setting {key}. Settings: {', '.join(TEXTS)}, postgres, automatic, series.")
         elif value is not None and not isinstance(value, str):
             raise ConfigError(f"{path}: {key} must be text. Put it between quotes.")
     return data
@@ -98,6 +114,38 @@ def check_postgres(path, value):
                                     else not isinstance(setting, str)):
             raise ConfigError(f"{path}: {key} under postgres must be "
                               + ("a number, without quotes." if key == "port" else "text. Put it between quotes."))
+
+
+def check_automatic(path, value):
+    if not isinstance(value, dict) or not set(value) <= set(AUTOMATIC):
+        raise ConfigError(f"{path}: the settings under automatic are {', '.join(AUTOMATIC)}.")
+    value = {**AUTOMATIC, **value}
+    if not isinstance(value["enabled"], bool):
+        raise ConfigError(f"{path}: enabled under automatic must be true or false.")
+    if not all(isinstance(value[k], str) and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value[k]) for k in ("from", "until")):
+        raise ConfigError(f'{path}: from and until under automatic must be times between quotes, like "01:00".')
+    if value["from"] == value["until"]:
+        raise ConfigError(f"{path}: from and until under automatic must be different.")
+    if not isinstance(value["files"], int) or isinstance(value["files"], bool) or not 1 <= value["files"] <= 1000:
+        raise ConfigError(f"{path}: files under automatic must be a number from 1 to 1000.")
+    if value["series"] not in ("chosen", "all"):
+        raise ConfigError(f"{path}: series under automatic must be chosen or all.")
+
+
+def automatic(path):
+    return {**AUTOMATIC, **(read(path).get("automatic") or {})}
+
+
+def set_automatic(path, new):
+    check_automatic(path, new)
+    data = read(path)
+    if data.get("automatic") is None:
+        data["automatic"] = yaml().load("enabled: false")  # a block, not { }
+    section = data["automatic"]
+    for key, value in new.items():
+        if section.get(key) != value:
+            section[key] = DoubleQuotedScalarString(value) if key in ("from", "until") else value
+    write(path, data)
 
 
 def postgres(path):
@@ -124,9 +172,10 @@ def set_postgres(path, server):
 
 
 def load(path):
-    """{setting: value} for what is set, and {series: language}."""
+    """{setting: value} for what is set, and {series: {its own choices}}."""
     data = read(path)
-    series = {str(name): v["language"] for name, v in (data.get("series") or {}).items() if v and v.get("language")}
+    series = {str(name): {k: v[k] for k in SERIES if v.get(k) not in (None, "")}
+              for name, v in (data.get("series") or {}).items() if v}
     return {key: str(data[key]) for key in TEXTS if data.get(key)}, series
 
 
@@ -172,20 +221,26 @@ def update(path, old, new, old_series, new_series):
         if old.get(key) != value:
             data[key] = DoubleQuotedScalarString(value)
     for name in old_series.keys() | new_series.keys():
-        language = new_series.get(name)
-        if old_series.get(name) == language:
+        before, after = old_series.get(name, {}), new_series.get(name, {})
+        if before == after:
             continue
         if data.get("series") is None:
             data["series"] = yaml().load("a: 1")  # a block, not { }
             del data["series"]["a"]
         series = data["series"]
         key = next((k for k in series if str(k) == name), name)
-        if language:
-            entry = yaml().load("language: x")
-            entry["language"] = language
-            series[key] = entry
-        else:
-            series.pop(key, None)
-            if not series:
-                del data["series"]
+        for choice in SERIES:
+            if before.get(choice) == after.get(choice):
+                continue
+            if choice in after:
+                if not series.get(key):
+                    series[key] = yaml().load("a: 1")
+                    del series[key]["a"]
+                series[key][choice] = after[choice]
+            elif series.get(key):
+                series[key].pop(choice, None)
+        if key in series and not series[key]:
+            del series[key]
+        if not series:
+            del data["series"]
     write(path, data)

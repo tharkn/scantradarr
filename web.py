@@ -27,7 +27,9 @@ import time
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
 from authlib.integrations.base_client import OAuthError
@@ -49,7 +51,10 @@ import translate as T
 HERE = Path(__file__).resolve().parent
 CONFIG = T.CONFIG
 try:
-    saved, SERIES_LANGUAGE = config.load(CONFIG)  # SERIES_LANGUAGE: series that don't follow LANGUAGE
+    saved, own = config.load(CONFIG)
+    SERIES_LANGUAGE = {name: v["language"] for name, v in own.items() if "language" in v}  # those that don't follow LANGUAGE
+    SERIES_AUTOMATIC = {name: v["automatic"] for name, v in own.items() if "automatic" in v}
+    AUTOMATIC = config.automatic(CONFIG)
     os.environ.pop("SCANTRADARR_DATABASE", None)
     T.DB.open()
     os.environ["SCANTRADARR_DATABASE"] = json.dumps(T.DB.server)  # for translate.py
@@ -74,8 +79,29 @@ SESSION_HOURS = 12
 RETRY_MINUTES = 30  # after the Claude plan's limit was hit
 
 
+SETTLED_SECONDS = 600  # a library file that changed more recently may still be being copied
+LOOK_SECONDS = 600     # how long to wait before looking again for files to translate automatically
+
+
 def language_of(series):
     return SERIES_LANGUAGE.get(series, LANGUAGE)
+
+
+def is_automatic(series):
+    return SERIES_AUTOMATIC.get(series, AUTOMATIC["series"] == "all")
+
+
+def night(now=None):
+    """The day on which the current automatic period started, or None outside of it. It may pass midnight."""
+    if not AUTOMATIC["enabled"]:
+        return None
+    now = now or datetime.now()
+    start, end, time_now = AUTOMATIC["from"], AUTOMATIC["until"], now.strftime("%H:%M")
+    if start < end:
+        return now.date().isoformat() if start <= time_now < end else None
+    if time_now >= start:
+        return now.date().isoformat()
+    return (now.date() - timedelta(days=1)).isoformat() if time_now < end else None
 
 
 # ------------------------------------------------------------------ library
@@ -138,9 +164,21 @@ def library():
             f["label"], key = describe(f["path"])
             f["volume"] = key[0] == 0
         out.append({"name": name, "language": language_of(name), "own_language": name in SERIES_LANGUAGE,
+                    "automatic": is_automatic(name), "own_automatic": SERIES_AUTOMATIC.get(name), "scheduled": AUTOMATIC["enabled"],
                     "files": [f for f in files if f["original"]],
                     "orphans": [f for f in files if not f["original"]]})
     return out
+
+
+def next_automatic(skip, after):
+    """The next file to translate without being asked. Series take turns: the one after `after` comes first."""
+    series = [s for s in library() if is_automatic(s["name"])]
+    turn = next((i for i, s in enumerate(series) if s["name"].lower() > after.lower()), 0)
+    for s in series[turn:] + series[:turn]:
+        for f in s["files"]:
+            if not f["translated"] and f["path"] not in skip \
+                    and time.time() - (LIBRARY / f["path"]).stat().st_mtime >= SETTLED_SECONDS:
+                return f["path"]
 
 
 def cover(series):
@@ -175,6 +213,7 @@ class Queue:
         self.wake = threading.Condition(self.lock)
         self.process = None
         self.closing = False
+        self.look_after = 0  # when to look again for files to translate automatically
         self.load()
 
     def load(self):
@@ -182,8 +221,11 @@ class Queue:
             self.stored = {key: (position, data) for key, position, data in
                            run("SELECT id, position, data FROM queue ORDER BY position")}
             paused = run("SELECT value FROM state WHERE key = 'paused'")
+            automatic = run("SELECT value FROM state WHERE key = 'automatic'")
         self.items = [json.loads(data) for _, data in self.stored.values()]
         self.paused = json.loads(paused[0][0]) if paused else None
+        # the last automatic period: how many files it did, those you stopped, and the series whose turn it was
+        self.tonight = json.loads(automatic[0][0]) if automatic else {"night": None, "done": 0, "stopped": [], "series": ""}
         for item in self.items:
             if item["state"] == "running":  # the app was restarted meanwhile
                 item["state"] = "waiting"
@@ -212,8 +254,8 @@ class Queue:
                 run.many("INSERT INTO queue (id, position, data) VALUES (?, ?, ?) "
                          "ON CONFLICT (id) DO UPDATE SET position = excluded.position, data = excluded.data",
                          [(key, *value) for key, value in now.items() if self.stored.get(key) != value])
-                run("INSERT INTO state (key, value) VALUES ('paused', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                    (json.dumps(self.paused),))
+                run.many("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                         [("paused", json.dumps(self.paused)), ("automatic", json.dumps(self.tonight))])
             self.stored = now
         except (db.Unavailable, config.ConfigError) as error:
             print(f"The queue could not be saved. {error}", file=sys.stderr, flush=True)
@@ -221,19 +263,22 @@ class Queue:
     def view(self):
         with self.lock:
             return {"items": [dict(i, label=describe(i["path"])[0], series=Path(i["path"]).parent.name)
-                              for i in self.items], "paused": self.paused}
+                              for i in self.items], "paused": self.paused,
+                    "automatic": {**AUTOMATIC, "now": night() is not None,
+                                  "done": self.tonight["done"] if night() in (None, self.tonight["night"]) else 0}}
 
     def active(self, rel):
         with self.lock:
             return next((i for i in self.items if i["path"] == rel and i["state"] in ("waiting", "running")), None)
 
-    def add(self, rels, redo=False):
+    def add(self, rels, redo=False, automatic=False):
         with self.wake:
             for rel in rels:
-                if self.active(rel):
+                if known := self.active(rel):
+                    known["automatic"] = known.get("automatic", False) and automatic  # asked for by hand: it stays
                     continue
                 self.items = [i for i in self.items if i["path"] != rel]
-                self.items.append({"id": uuid.uuid4().hex, "path": rel, "state": "waiting", "redo": redo,
+                self.items.append({"id": uuid.uuid4().hex, "path": rel, "state": "waiting", "redo": redo, "automatic": automatic,
                                    "language": language_of(Path(rel).parent.name),
                                    "stage": None, "done": 0, "total": 0, "message": "", "log": [], "linked": False,
                                    "started": None, "finished": None})
@@ -247,6 +292,8 @@ class Queue:
             if not item:
                 raise HTTPException(404, "This file is not in the queue any more.")
             self.items.remove(item)
+            if item.get("automatic") and item["state"] in ("waiting", "running"):
+                self.tonight["stopped"].append(item["path"])  # or it would come back at once
             if item["state"] == "running":
                 self.kill()
             self.save()
@@ -268,19 +315,61 @@ class Queue:
                 pass
 
     def next(self):
-        """Wait for something to do."""
-        with self.wake:
-            while not self.closing:
-                wait = None
+        """Wait for something to do: what you asked for first, then what the schedule allows."""
+        while True:
+            with self.wake:
+                if self.closing:
+                    return None
+                wait = 30 if AUTOMATIC["enabled"] else None
                 if self.paused and self.paused["until"]:
-                    wait = self.paused["until"] - time.time()
-                    if wait <= 0:
+                    left = self.paused["until"] - time.time()
+                    if left <= 0:
                         self.paused = None
                         self.save()
-                item = None if self.paused else next((i for i in self.items if i["state"] == "waiting"), None)
-                if item:
-                    return item
-                self.wake.wait(wait)
+                    else:
+                        wait = min(left, wait or left)
+                self.drop_late()
+                waiting = [] if self.paused else [i for i in self.items if i["state"] == "waiting"]
+                if waiting:
+                    return min(waiting, key=lambda i: i.get("automatic", False))
+                if self.paused or not self.automatic_left() or time.time() < self.look_after:
+                    self.wake.wait(wait)
+                    continue
+                skip = {i["path"] for i in self.items if i["state"] == "failed"} | set(self.tonight["stopped"])
+                turn = self.tonight["series"]
+            try:
+                path = next_automatic(skip, turn)  # reads the disk: without the lock, so that the app still answers
+            except OSError as error:  # a file that has just gone, or a disk that is away
+                print(f"Automatic translation: {error}", file=sys.stderr, flush=True)
+                path = None
+            with self.wake:
+                if path and self.automatic_left() and not self.closing:
+                    self.tonight["series"] = Path(path).parent.name
+                    self.add([path], automatic=True)
+                else:
+                    self.look_after = time.time() + LOOK_SECONDS
+
+    def look_again(self):
+        with self.wake:
+            self.look_after = 0
+            self.wake.notify_all()
+
+    def automatic_left(self):
+        """How many more files the schedule may translate now."""
+        now = night()
+        if now and now != self.tonight["night"]:
+            self.tonight = {"night": now, "done": 0, "stopped": [], "series": self.tonight["series"]}
+        return max(0, AUTOMATIC["files"] - self.tonight["done"]) if now else 0
+
+    def count_automatic(self, item):
+        if item.get("automatic"):
+            self.tonight["done"] += 1
+
+    def drop_late(self):
+        """After the period, what the schedule added and could not finish leaves the queue. What is done of it is kept."""
+        if not night() and any(i["state"] == "waiting" and i.get("automatic") for i in self.items):
+            self.items = [i for i in self.items if i["state"] != "waiting" or not i.get("automatic")]
+            self.save()
 
     def run(self):
         while item := self.next():
@@ -290,6 +379,7 @@ class Queue:
                 with self.lock:
                     item.update(state="failed", message=str(error), finished=time.time())
                     metrics.count("files_total", language=item["language"], result="failed")
+                    self.count_automatic(item)
                     self.save()
 
     def translate(self, item):
@@ -339,6 +429,8 @@ class Queue:
                 if code == 0:
                     item.update(state="done", redo=False, finished=time.time())
                     metrics.count("files_total", language=item["language"], result="linked" if item["linked"] else "translated")
+                    if not item["linked"]:  # a link costs nothing
+                        self.count_automatic(item)
                     if not item["linked"] and item["stage"] == "letter":  # the only stage that always counts all pages
                         metrics.count("pages_total", item["total"], language=item["language"])
                 elif code == T.PLAN_LIMIT:
@@ -347,6 +439,7 @@ class Queue:
                 else:
                     item.update(state="failed", message=last, finished=time.time())
                     metrics.count("files_total", language=item["language"], result="failed")
+                    self.count_automatic(item)
                     if last.startswith("Claude Code:"):  # every other file would fail too
                         self.pause(last)
             self.save()
@@ -472,7 +565,7 @@ def link_problem():
 def settings():
     return {"library": str(LIBRARY), "out": str(OUT), "library_missing": not LIBRARY.is_dir(),
             "out_missing": not language_folder(LANGUAGE).is_dir(), "warning": link_problem(),
-            "language": LANGUAGE, "models": MODELS_URL, "config": str(CONFIG),
+            "language": LANGUAGE, "models": MODELS_URL, "config": str(CONFIG), "automatic": AUTOMATIC,
             "database": T.DB.where, "password_from_environment": bool(db.password_from_environment()),
             "postgres": T.DB.server and {**{k: v for k, v in T.DB.server.items() if k != "password"},
                                          "has_password": bool(T.DB.server["password"])}}
@@ -480,7 +573,9 @@ def settings():
 
 def current():
     return ({"library": str(LIBRARY), "translated": str(OUT), "language": LANGUAGE,
-             "models_url": MODELS_URL}, dict(SERIES_LANGUAGE))
+             "models_url": MODELS_URL},
+            {name: {key: own[name] for key, own in (("language", SERIES_LANGUAGE), ("automatic", SERIES_AUTOMATIC)) if name in own}
+             for name in SERIES_LANGUAGE.keys() | SERIES_AUTOMATIC.keys()})
 
 
 written = current()  # what config.yaml is known to say
@@ -816,6 +911,46 @@ def put_series(series: str = Body(), language: str | None = Body()):
             SERIES_LANGUAGE[series] = known_language(language)
         save_settings()
     return {"language": language_of(series), "own_language": series in SERIES_LANGUAGE}
+
+
+@app.put("/api/series/automatic")
+def put_series_automatic(series: str = Body(), automatic: bool = Body()):
+    """Whether the schedule translates this series."""
+    check_series(series)
+    with config_lock:
+        check_config()
+        if automatic == (AUTOMATIC["series"] == "all"):
+            SERIES_AUTOMATIC.pop(series, None)
+        else:
+            SERIES_AUTOMATIC[series] = automatic
+        save_settings()
+    queue.look_again()
+    return {"automatic": is_automatic(series)}
+
+
+class Schedule(BaseModel):
+    enabled: bool
+    start: str = Field(alias="from", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    until: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    files: int = Field(ge=1, le=1000)
+    series: Literal["chosen", "all"]
+
+
+@app.put("/api/automatic")
+def put_automatic(schedule: Schedule):
+    global AUTOMATIC
+    new = schedule.model_dump(by_alias=True)
+    if new["from"] == new["until"]:
+        raise HTTPException(422, "The start and the end must be different times.")
+    with config_lock:
+        check_config()
+        try:
+            config.set_automatic(CONFIG, new)
+        except OSError as error:
+            raise HTTPException(500, f"The schedule was not changed: {CONFIG} could not be written ({error}).")
+        AUTOMATIC = new
+    queue.look_again()
+    return settings()
 
 
 @app.get("/api/folders")

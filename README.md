@@ -56,6 +56,19 @@ On every push to `main`, GitHub Actions runs the tests, then builds `ghcr.io/tha
 two tags: `latest`, and `sha-<commit>` to go back to a given version. It uses an NVIDIA card through the `nvidia`
 container runtime (driver 525 or newer), and the processor when there is none.
 
+## Automatic translation
+
+Off by default. Turned on in Settings, it translates by itself every day between two times, up to a number of files a day, and
+takes one file of each series in turn. You choose the series on their pages, or take all of them and turn some off.
+
+- What you add to the queue yourself goes first, and doesn't count. Nor do files already in the right language.
+- Every other file uses your Claude plan. At its limit, the queue waits and tries again until the end time.
+- After the end time no new file starts, but the current one is finished.
+- A file that failed is not tried again until you ask. One you stop is left alone until the next day.
+- Files that changed in the last 10 minutes wait: they may still be being copied.
+
+The times are those of the server: in a container, set `TZ`, for example `TZ=Europe/Paris`.
+
 ## Glossaries
 
 One per series folder and per language, edited on the series page.
@@ -70,9 +83,16 @@ library: "/media/Mangas"
 translated: "/media/mangas_translated"   # gives /media/mangas_translated_fr/Hell Mode
 language: "fr"
 models_url: "https://scantradarr.s3.fr-par.scw.cloud"
-series:                             # only those with their own language
+automatic:
+  enabled: true
+  from: "01:00"
+  until: "07:00"
+  files: 10                         # a day, at most
+  series: chosen                    # or all
+series:                             # only those with their own choices
   Hell Mode:
     language: fr
+    automatic: true
 ```
 
 A change made in the app is written at once and keeps your comments. After editing the file by hand, restart the app.

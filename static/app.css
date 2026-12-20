@@ -207,7 +207,11 @@ dialog h2 { font-size: 16px; }
 .language span { font-size: 13px; }
 
 .database { margin-top: 36px; }
-.database .setting .hint { margin-top: 0; }
+.database .setting .hint, .schedule .setting .hint { margin-top: 0; }
+.schedule input[type=number], .schedule input[type=time] { flex: 0 1 9rem; }
+.schedule { margin-top: 36px; }
+.schedule .card > .btn { margin-top: 18px; }
+.plan { margin-bottom: 18px; }
 .database .btn { margin-top: 18px; }
 .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 0 18px; }
 .pair .setting { margin-bottom: 14px; }

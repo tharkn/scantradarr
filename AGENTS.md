@@ -27,6 +27,8 @@ width (390 px), with no error in the console.
 
 - While the server is away, `api()` in `app.js` waits and repeats reads, never writes. Every answer carries `X-Version`: an open
   page reloads itself when it changes, unless something is being written.
+- The schedule lives in `Queue.next()`: it adds one file at a time, marked `automatic`, when nothing else waits. It must never
+  spend more of the Claude plan than `files` a day, also after a restart (`state` table, key `automatic`).
 - Metrics (`metrics.py`): on their own port, without login, so never a name of a series or a file in them. `translate.py` sends
   counters with `metrics.report()`. A new metric goes in `HELP`, in `prepare()` if it is a counter, and in `README.md`.
 

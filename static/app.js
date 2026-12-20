@@ -191,13 +191,21 @@ function banner(name, tab) {
     await route(true);
   }) });
   let before = "";
+  const automatic = h("input", { type: "checkbox", id: "automatic", onchange: attempt(async () => {
+    const on = automatic.checked;
+    try { await api("/api/series/automatic", "PUT", { series: name, automatic: on }); } catch (error) { automatic.checked = !on; throw error; }
+    toast(on ? "This series is translated automatically" : "This series is only translated when you ask");
+  }) }), schedule = h("a", { href: "#/settings" });
   const link = (key, icons, text, to) => h("a", { href: to, "aria-current": key === tab && "page" }, icon(icons), text);
   return {
     node: h("div.head", {},
       h("div.banner", {}, h("div.backdrop", {}, cover(name)), h("div.cover", {}, cover(name)), h("div.about", {}, h("h2", {}, name), summary, h("div.meter", {}, progress),
-        h("div.language", {}, h("label", { for: "language" }, "Translate into"), language, h("span", {}, supported())))),
+        h("div.language", {}, h("label", { for: "language" }, "Translate into"), language, h("span", {}, supported())),
+        h("div.language", {}, automatic, h("label", { for: "automatic" }, "Translate automatically"), schedule))),
       h("div.tabs", {}, link("files", "library", "Files", seriesLink(name)), link("glossary", "glossary", "Glossary", `${seriesLink(name)}/glossary`))),
-    update({ files, language: code, own_language: own }) {
+    update({ files, language: code, own_language: own, automatic: on, scheduled }) {
+      if (document.activeElement !== automatic) automatic.checked = on;
+      schedule.textContent = scheduled ? "Schedule" : "The schedule is off";
       before = own ? code : "";
       if (document.activeElement !== language)
         language.replaceChildren(h("option", { value: "", selected: !own }, `Default (${languageName(langs.default)})`), ...languageOptions(own && code));
@@ -324,7 +332,9 @@ async function activityScreen(tab) {
     const items = queue.items.filter((i) => history === ["done", "failed"].includes(i.state));
     history ? items.sort((a, b) => b.finished - a.finished) : items.sort((a, b) => (b.state === "running") - (a.state === "running"));
     const until = queue.paused?.until && new Date(queue.paused.until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const auto = queue.automatic;
     body.replaceChildren(...[
+      !history && auto.enabled && h("p.dim.plan", {}, auto.now ? `Automatic translation is on until ${auto.until}: ${auto.done} of ${count(auto.files, "file")} done. ` : `Automatic translation starts at ${auto.from}, for up to ${count(auto.files, "file")}. `, h("a", { href: "#/settings" }, "Change the schedule")),
       queue.paused && h("div.notice", {}, h("p", {}, h("strong", {}, "The queue is paused. "), queue.paused.message, until ? ` It tries again at ${until}.` : " Fix this, then resume."), h("button.btn", { onclick: act("/api/queue/resume", "POST") }, "Resume now")),
       items.length ? h("table.files", {}, h("thead", {}, h("tr", {}, h("th", {}, "Title"), h("th.status", {}, "Status"), h(history ? "th.when" : "th.bar", {}, history ? "Finished" : "Progress"), h("th.acts", {}))), h("tbody", {}, items.flatMap(rows)))
         : history ? empty("activity", "No history yet", "Finished translations show up here.") : empty("activity", "The queue is empty", "Pick volumes or chapters in the ", h("a", { href: "#/" }, "library"), "."),
@@ -497,6 +507,39 @@ function chooseFolder(title, start) {
 }
 
 /* Its own form: switching database tests the connection and may copy everything. */
+function automaticForm(saved, library) {
+  const input = (key, props) => h("input", { id: `auto-${key}`, required: true, oninput: () => update(), ...props });
+  const on = h("select", { id: "auto-enabled", onchange: () => update() }, h("option", { value: "" }, "Off"), h("option", { value: "on" }, "Every day"));
+  const from = input("from", { type: "time" }), until = input("until", { type: "time" }), files = input("files", { type: "number", min: "1", max: "1000" });
+  const series = h("select", { id: "auto-series", onchange: () => update() }, h("option", { value: "chosen" }, "Only the series you turn on"), h("option", { value: "all" }, "All series except those you turn off"));
+  const todo = h("p.hint"), save = h("button.btn.primary", { type: "submit" }, "Save schedule");
+  const values = () => ({ enabled: on.value === "on", from: from.value, until: until.value, files: Number(files.value), series: series.value });
+  const changed = () => Object.entries(values()).some(([key, value]) => value !== saved.automatic[key]);
+  const row = (field, label, hint) => h("div.setting", {}, h("label", { for: field.id }, label), h("div.tools", {}, field), hint && h("p.hint", {}, hint));
+  const details = h("div", {}, h("div.pair", {}, row(from, "Start at"), row(until, "Start no new file after")),
+    row(files, "Files a day, at most", "Every file uses your Claude plan. Files already in the right language are linked, and don't count."),
+    row(series, "Series", "You turn a series on or off on its page."), todo);
+  function update() {
+    details.hidden = on.value !== "on";
+    for (const field of [from, until, files]) field.disabled = details.hidden;
+    const mine = library.filter((s) => s.own_automatic ?? series.value === "all"), left = mine.reduce((sum, s) => sum + s.files.filter((f) => !f.translated).length, 0);
+    todo.textContent = mine.length ? `With these settings: ${mine.length} series, ${count(left, "file")} not translated yet.` : "No series is turned on yet, so nothing will be translated.";
+    save.disabled = !changed();
+  }
+  function fill() {
+    const { enabled, ...rest } = saved.automatic;
+    on.value = enabled ? "on" : "";
+    from.value = rest.from; until.value = rest.until; files.value = rest.files; series.value = rest.series;
+    update();
+  }
+  const card = h("form.narrow.schedule", { onsubmit: (event) => { event.preventDefault(); attempt(async () => {
+    saved = await api("/api/automatic", "PUT", on.value === "on" ? values() : { ...saved.automatic, enabled: false });
+    fill(); toast(saved.automatic.enabled ? "Schedule saved" : "The schedule is off");
+  })(); } }, h("section.card", {}, h("h2", {}, "Automatic translation"), row(on, "Translate what is missing"), details, save));
+  fill();
+  return { card, changed };
+}
+
 function databaseForm(saved) {
   const kind = h("select", { id: "db-kind", onchange: () => update() }, h("option", { value: "sqlite" }, "SQLite"), h("option", { value: "postgres" }, "PostgreSQL"));
   const now = h("p.hint"), save = h("button.btn.primary", { type: "submit" }, "Save database"), inputs = {};
@@ -545,8 +588,8 @@ function databaseForm(saved) {
 }
 
 async function settingsScreen() {
-  let saved = await api("/api/settings");
-  const database = databaseForm(saved);
+  let [saved, found] = await Promise.all([api("/api/settings"), api("/api/library")]);
+  const database = databaseForm(saved), automatic = automaticForm(saved, found);
   const field = (id, label, hint, picked = (path) => path) => {
     const input = h("input", { id, type: "text", spellcheck: "false", autocomplete: "off", oninput: () => update() }), note = h("p.warning");
     input.value = saved[id];
@@ -585,8 +628,8 @@ async function settingsScreen() {
       h("p.hint", {}, `${supported()} A series can have its own language, chosen on its page.`))),
     h("section.card", {}, h("h2", {}, "Models"), h("div.setting", {}, h("label", { for: "models" }, "Models address"), h("div.tools", {}, models),
       h("p.hint", {}, "The models that find, read and erase the text are downloaded from here the first time they are needed, about 320 MB in all. No account is needed. The app refuses any file that isn't the one it expects."))),
-    h("p.hint", {}, `These settings are also in ${saved.config}. After editing that file by hand, restart the app.`), save), database.card);
-  dirty = () => changed() || database.changed();
+    h("p.hint", {}, `These settings are also in ${saved.config}. After editing that file by hand, restart the app.`), save), automatic.card, database.card);
+  dirty = () => changed() || automatic.changed() || database.changed();
   update();
 }
 
