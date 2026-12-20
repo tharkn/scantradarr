@@ -6,6 +6,7 @@ import hashlib
 import importlib
 import io
 import json
+import os
 import sys
 import threading
 import time
@@ -21,6 +22,9 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import config
+import db
+
 FAKE = '''
 import json, os, sys, time, zipfile
 source, target = sys.argv[1], sys.argv[3]
@@ -30,7 +34,7 @@ if "limit" in source and not os.path.exists(source + ".ok"):
     open(source + ".ok", "w").close(); print("Claude plan limit: You've hit your limit"); sys.exit(75)
 if "broken" in source: print("This page is damaged"); sys.exit(1)
 if "login" in source: print("Claude Code: Invalid API key"); sys.exit(1)
-if "--pages" in sys.argv and "nodraw" in open(os.path.join(os.environ["SCANTRADARR_DATA"], "work", "A - Ch. 0001", "translation.fr.json")).read():
+if "--pages" in sys.argv and os.path.exists(os.path.join(os.environ["SCANTRADARR_DATA"], "nodraw")):
     print("no drawing", file=sys.stderr); sys.exit(1)
 os.makedirs(os.path.dirname(target), exist_ok=True)
 open(target, "wb").write(open(source, "rb").read())
@@ -95,9 +99,22 @@ def provider():
     server.shutdown()
 
 
+# The same tests run on PostgreSQL with TEST_POSTGRES="host port database user password". Its tables are deleted.
+SERVER = dict(zip(("host", "port", "database", "user", "password"), os.environ.get("TEST_POSTGRES", "").split()))
+PASSWORD = SERVER.get("password", "")
+
+
 @pytest.fixture
 def load(tmp_path, monkeypatch):
     """Import web.py with fresh settings and folders."""
+    for name in ("SCANTRADARR_POSTGRES_PASSWORD", "SCANTRADARR_DATABASE"):
+        monkeypatch.setenv(name, "")  # restored after the test, whatever the app does with it
+    if SERVER:
+        monkeypatch.setattr(config, "postgres", lambda path: dict(SERVER))
+        with db.connect_postgres(SERVER, True) as run:
+            for table in db.TABLES:
+                run(f"DROP TABLE IF EXISTS {table}")
+
     def go(**settings):
         for key in ("SCANTRADARR_NO_LOGIN", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL", "OIDC_GROUP"):
             monkeypatch.delenv(key, raising=False)
@@ -279,21 +296,19 @@ def test_restart_keeps_the_queue(load, tmp_path):
     with TestClient(web.app) as c:
         c.post("/api/queue", json={"paths": ["A/slow.cbz", "A/A - Ch. 0001.cbz"]})
         until(lambda: state(c, "A/slow.cbz") == "running" and web.queue.process)
-    saved = json.loads((tmp_path / "data/queue.json").read_text())["items"]
-    assert [i["state"] for i in saved] == ["waiting", "waiting"]
+    saved = load(SCANTRADARR_NO_LOGIN="1").queue.items
+    assert [(i["path"], i["state"]) for i in saved] == [("A/slow.cbz", "waiting"), ("A/A - Ch. 0001.cbz", "waiting")]
 
 
 # ------------------------------------------------------ review and glossary
 
 @pytest.fixture
 def done(client, tmp_path):
-    rel, work = "A/A - Ch. 0001.cbz", tmp_path / "data/work/A - Ch. 0001"
-    work.mkdir(parents=True)
+    rel, T = "A/A - Ch. 0001.cbz", client.web.T
     block = {"id": "001-1", "box": [1, 2, 30, 40], "bubble": None, "text": "Hello Hero", "confidence": 1, "lines": [[1, 2, 30, 40]]}
-    (work / "analysis.json").write_text(json.dumps({"001.jpg": [block], "002.jpg": []}))
-    (work / "translation.fr.json").write_text(json.dumps({"001-1": {"en": "Hello Hero", "text": "Salut", "skip": False}}))
-    (tmp_path / "data/glossary/fr").mkdir(parents=True)
-    (tmp_path / "data/glossary/fr/A.json").write_text(json.dumps({"series": "A", "terms": {"Hero": "Héros"}, "address": {}, "notes": [], "chapters": []}))
+    T.Chapter(tmp_path / "lib" / rel).save("fr", {"001-1": {"en": "Hello Hero", "text": "Salut", "skip": False}}, {"001.jpg": [block], "002.jpg": []})
+    with T.Glossary("A", "fr").editing() as data:
+        data["terms"]["Hero"] = "Héros"
     cbz(tmp_path / "out" / rel.replace("A/", "A FR/"))
     return rel
 
@@ -309,11 +324,12 @@ def test_review_and_correct(client, done, tmp_path):
 
 
 def test_failed_redraw_changes_nothing(client, done, tmp_path):
-    file = tmp_path / "data/work/A - Ch. 0001/translation.fr.json"
-    before = json.loads(file.read_text())
-    reply = client.put("/api/review", json={"path": done, "page": "001.jpg", "lines": {"001-1": {"text": "nodraw", "skip": False}}})
+    chapter = client.web.T.Chapter(tmp_path / "lib" / done)
+    before = chapter.translation("fr")
+    (tmp_path / "data/nodraw").touch()
+    reply = client.put("/api/review", json={"path": done, "page": "001.jpg", "lines": {"001-1": {"text": "Autre", "skip": False}}})
     assert reply.status_code == 500 and "nothing was changed" in reply.json()["detail"]
-    assert json.loads(file.read_text()) == before
+    assert before and chapter.translation("fr") == before
 
 
 def test_glossary_edits_merge_with_a_running_translation(client, done, tmp_path):
@@ -473,10 +489,15 @@ def test_settings_need_a_session(sso):
     assert sso.get("/api/settings").status_code == 401 and sso.get("/api/folders").status_code == 401
 
 
+def glossaries(T):
+    with T.DB.reading() as run:
+        return run("SELECT series, language FROM glossaries ORDER BY language")
+
+
 def test_glossary_belongs_to_the_series_folder(client, load, tmp_path, monkeypatch):
     """Files naming their series differently share one glossary, which can be filled in beforehand."""
     assert client.get("/api/glossary?series=A").json()["terms"] == {}
-    assert not (tmp_path / "data/glossary").exists(), "looking at it creates nothing"
+    assert glossaries(client.web.T) == [], "looking at it creates nothing"
     client.patch("/api/glossary?series=A", json={"terms": {"Hero": "Héros"}})
     T, asked = client.web.T, []
     monkeypatch.setattr(T, "already_in", lambda *_: False)
@@ -491,7 +512,7 @@ def test_glossary_belongs_to_the_series_folder(client, load, tmp_path, monkeypat
     T.translate_chapter(tmp_path / "lib/A/A - Vol. 03.cbz", tmp_path / "out/x.cbz", "m", lambda n: None, "fr", series="A")
     assert "Héros" in asked[0]
     assert client.get("/api/glossary?series=A").json()["terms"] == {"Hero": "Héros", "Sword": "Épée"}
-    assert [p.name for p in (tmp_path / "data/glossary").rglob("*.json")] == ["A.json"]
+    assert glossaries(T) == [("A", "fr")]
 
 
 # ---------------------------------------------------------------- language
@@ -517,7 +538,7 @@ def test_language_default_and_per_series(load, tmp_path, monkeypatch):
         assert c.put("/api/settings", json={**body, "language": "xx"}).json()["language"] == "xx" and of() == ("xx", False)
         assert c.put("/api/settings", json={**body, "language": "fr"}).status_code == 200
         c.put("/api/series", json={"series": "A", "language": "fr"})
-    assert sorted(str(p.relative_to(tmp_path / "data/glossary")) for p in (tmp_path / "data/glossary").rglob("*.json")) == ["fr/A.json", "xx/A.json"]
+    assert glossaries(web.T) == [("A", "fr"), ("A", "xx")]
     assert load(SCANTRADARR_NO_LOGIN="1").SERIES_LANGUAGE == {"A": "fr"}, "kept after a restart"
 
 
@@ -629,7 +650,6 @@ def test_models_are_downloaded_once_and_checked(load, store, tmp_path, monkeypat
 
 
 def test_models_address_in_settings(load, store, monkeypatch):
-    import os
     _, address = store
     monkeypatch.setenv("SCANTRADARR_MODELS_URL", "")
     web = load(SCANTRADARR_NO_LOGIN="1")
@@ -699,3 +719,187 @@ def test_broken_or_read_only_config_changes_nothing(client, done, tmp_path):
     assert client.put("/api/series", json={"series": "A", "language": "fr"}).status_code == 409
     path.chmod(0o644)
     assert files(tmp_path / "out") == before and path.read_text() == text and not client.web.SERIES_LANGUAGE
+
+
+# ---------------------------------------------------------------- database
+
+def test_sqlite_unless_postgres_is_configured(tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    monkeypatch.delenv("SCANTRADARR_DATABASE", raising=False)
+    base = db.Database(tmp_path, path)
+    assert base.configured() is None and base.where == f"SQLite, {tmp_path}/scantradarr.db"
+    path.write_text("postgres:\n  host: pg\n  password: 'a b'\n")
+    assert base.configured() == {"host": "pg", "port": 5432, "database": "scantradarr", "user": "scantradarr", "password": "a b"}
+    monkeypatch.setenv("SCANTRADARR_DATABASE", "null")
+    assert base.configured() is None, "translate.py uses what the web app uses"
+
+
+@pytest.mark.parametrize("text, words", [("postgres:", "at least a host"), ("postgres: {port: 1}", "at least a host"), ("postgres: {host: a, name: b}", "unknown setting name under postgres"),
+                                         ("postgres: {host: a, port: '1'}", "must be a number"), ("postgres: {host: a, user: 12}", "must be text"), ("postgres: {host: a, password: 12}", "must be text")])
+def test_wrong_postgres_settings_are_explained(tmp_path, text, words):
+    (tmp_path / "config.yaml").write_text(text)
+    with pytest.raises(config.ConfigError, match=words):
+        config.postgres(tmp_path / "config.yaml")
+
+
+def test_unreachable_postgres_stops_the_app_with_a_reason(load, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "postgres", lambda path: {"host": "127.0.0.1", "port": 1, "database": "x", "user": "x", "password": "hidden"})
+    with pytest.raises(SystemExit, match="Database: ") as stop:
+        load(SCANTRADARR_NO_LOGIN="1")
+    assert "hidden" not in str(stop.value) and not (tmp_path / "data/scantradarr.db").exists()
+
+
+def test_settings_show_the_database_but_no_password(load, tmp_path):
+    web = load(SCANTRADARR_NO_LOGIN="1")
+    with TestClient(web.app) as c:
+        text = c.get("/api/settings").text
+        assert ("PostgreSQL" if SERVER else "SQLite") in text and (not SERVER or PASSWORD not in text)
+
+
+def test_a_failed_change_leaves_nothing_behind(client, done):
+    T = client.web.T
+    with pytest.raises(RuntimeError):
+        with T.Glossary("A", "fr").editing() as data:
+            data["terms"]["Sword"] = "Épée"
+            raise RuntimeError
+    with pytest.raises(T.db.Unavailable):
+        with T.DB.writing() as run:
+            run("DELETE FROM terms")
+            run("SELECT nothing FROM nowhere")
+    assert T.Glossary("A", "fr").data["terms"] == {"Hero": "Héros"}
+
+
+def test_writers_wait_for_each_other(client):
+    T, count = client.web.T, 12
+
+    def add(i):
+        with T.Glossary("A", "fr").editing() as data:
+            time.sleep(0.01)
+            data["terms"][f"t{i}"] = "x"
+
+    threads = [threading.Thread(target=add, args=(i,)) for i in range(count)]
+    [t.start() for t in threads], [t.join() for t in threads]
+    assert len(T.Glossary("A", "fr").data["terms"]) == count
+
+
+def test_queue_survives_a_database_outage(load, tmp_path, monkeypatch):
+    web = load(SCANTRADARR_NO_LOGIN="1")
+    with TestClient(web.app) as c:
+        real = web.T.DB.transaction
+
+        def away(write):
+            raise db.Unavailable("Database: away")
+
+        monkeypatch.setattr(web.T.DB, "transaction", away)
+        assert c.get("/api/glossary?series=A").status_code == 503
+        c.post("/api/queue", json={"paths": ["A/A - Ch. 0001.cbz"]})
+        until(lambda: state(c, "A/A - Ch. 0001.cbz") == "done")
+        monkeypatch.setattr(web.T.DB, "transaction", real)
+        c.post("/api/queue", json={"paths": ["A/A - Vol. 03.cbz"]})
+        until(lambda: state(c, "A/A - Vol. 03.cbz") == "done")
+    assert [i["path"] for i in load_again(load).queue.items] == ["A/A - Ch. 0001.cbz", "A/A - Vol. 03.cbz"]
+
+
+def load_again(load):
+    return load(SCANTRADARR_NO_LOGIN="1")
+
+
+@pytest.mark.skipif(not SERVER, reason="needs TEST_POSTGRES")
+def test_new_postgres_takes_over_the_sqlite_file(load, tmp_path, monkeypatch):
+    with monkeypatch.context() as m:
+        m.setattr(config, "postgres", lambda path: None)
+        web = load(SCANTRADARR_NO_LOGIN="1")
+        with web.T.Glossary("A", "fr").editing() as data:
+            data["terms"]["Hero"], data["notes"] = "Héros", ["n"]
+        web.T.Chapter(tmp_path / "lib/A/A - Ch. 0001.cbz").save("fr", {"b": {"en": "x", "text": "é", "skip": True}}, {"001.jpg": []})
+        web.queue.add(["A/A - Vol. 03.cbz"])
+    web = load(SCANTRADARR_NO_LOGIN="1")
+    assert web.T.Glossary("A", "fr").data["terms"] == {"Hero": "Héros"} and [i["path"] for i in web.queue.items] == ["A/A - Vol. 03.cbz"]
+    assert web.T.Chapter(tmp_path / "lib/A/A - Ch. 0001.cbz").translation("fr") == {"b": {"en": "x", "text": "é", "skip": True}}
+    with web.T.Glossary("A", "fr").editing() as data:
+        data["terms"].clear()
+    assert not load(SCANTRADARR_NO_LOGIN="1").T.Glossary("A", "fr").data["terms"], "copied once only"
+
+
+# ----------------------------------------------------- database in Settings
+
+@pytest.fixture
+def fake_server(monkeypatch, tmp_path):
+    """PostgreSQL servers played by SQLite files, to test the switching everywhere."""
+    asked = []
+
+    def connect(server, write):
+        asked.append(server["host"])
+        if (db.password_from_environment() or server["password"]) != "right":
+            raise db.Unavailable("Database: password authentication failed")
+        return db.connect_sqlite(tmp_path / f"{server['host']}.db", write)
+
+    monkeypatch.setattr(db, "connect_postgres", connect)
+    return asked
+
+
+@pytest.mark.skipif(bool(SERVER), reason="starts on SQLite")
+def test_database_is_changed_from_settings(load, tmp_path, fake_server, monkeypatch):
+    web, path = load(SCANTRADARR_NO_LOGIN="1"), tmp_path / "data/config.yaml"
+    pg = {"host": "pg", "port": 5432, "database": "d", "user": "u", "password": "right"}
+    with TestClient(web.app) as c:
+        put = lambda server: c.put("/api/database", json={"postgres": server})
+        c.patch("/api/glossary?series=A", json={"terms": {"Hero": "Héros"}})
+        c.post("/api/queue", json={"paths": ["A/A - Ch. 0001.cbz"]})
+        until(lambda: state(c, "A/A - Ch. 0001.cbz") == "done")
+        text = path.read_text()
+        assert c.get("/api/settings").json()["postgres"] is None
+        wrong = put({**pg, "password": "wrong"})
+        assert wrong.status_code == 503 and "authentication failed" in wrong.json()["detail"]
+        for bad in ({**pg, "host": " "}, {**pg, "port": 0}, {**pg, "port": "x"}, {"host": "pg"}):
+            assert put(bad).status_code == 422, bad
+        assert path.read_text() == text and c.get("/api/settings").json()["database"].startswith("SQLite")
+
+        reply = put(pg)
+        assert reply.json()["copied"] and reply.json()["database"] == "PostgreSQL, database d on pg"
+        assert reply.json()["postgres"] == {"host": "pg", "port": 5432, "database": "d", "user": "u", "has_password": True} and '"right"' not in reply.text
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert config.postgres(path) == pg and "# Where your manga are" in path.read_text()
+        assert json.loads(os.environ["SCANTRADARR_DATABASE"]) == pg, "what translate.py receives"
+        assert c.get("/api/glossary?series=A").json()["terms"] == {"Hero": "Héros"} and state(c, "A/A - Ch. 0001.cbz") == "done"
+        c.patch("/api/glossary?series=A", json={"terms": {"Hero": "Héroïne"}})
+
+        del fake_server[:]
+        for other in ({"host": "evil"}, {"port": 1}, {"user": "v"}):
+            assert put({**pg, "password": None, **other}).status_code == 422
+        assert not fake_server, "the saved password never goes to another server"
+        assert put({**pg, "password": ""}).json()["copied"] is False and config.postgres(path)["password"] == "right", "empty keeps it"
+
+        assert put(None).json()["database"].startswith("SQLite") and config.postgres(path) is None
+        assert c.get("/api/glossary?series=A").json()["terms"] == {"Hero": "Héros"}, "nothing is copied back"
+        assert put(pg).json()["copied"] is False, "what PostgreSQL has is kept"
+        assert c.get("/api/glossary?series=A").json()["terms"] == {"Hero": "Héroïne"}
+        path.write_text(path.read_text().replace('"pg"', '"elsewhere"'))
+        assert c.get("/api/glossary?series=A").json()["terms"] == {"Hero": "Héroïne"}, "an edit by hand waits for a restart"
+
+
+@pytest.mark.skipif(bool(SERVER), reason="starts on SQLite")
+def test_password_from_the_environment_wins_and_locks_the_file(load, tmp_path, fake_server):
+    path = tmp_path / "data/config.yaml"
+    path.parent.mkdir()
+    path.write_text("postgres:\n  host: pg\n  password: 0ldpass   # mine\n")
+    web = load(SCANTRADARR_NO_LOGIN="1", SCANTRADARR_POSTGRES_PASSWORD="right")
+    server = {"host": "pg2", "port": 5432, "database": "scantradarr", "user": "scantradarr"}
+    with TestClient(web.app) as c:
+        seen = c.get("/api/settings")
+        assert seen.json()["password_from_environment"] and "right" not in seen.text and "0ldpass" not in seen.text
+        refused = c.put("/api/database", json={"postgres": {**server, "password": "new"}})
+        assert refused.status_code == 409 and "SCANTRADARR_POSTGRES_PASSWORD" in refused.json()["detail"]
+        assert c.put("/api/database", json={"postgres": server}).status_code == 200
+    text = path.read_text()
+    assert 'host: "pg2"' in text and "password: 0ldpass   # mine" in text and "right" not in text, "only the password is left alone"
+
+
+def test_database_stays_while_the_queue_works(client, tmp_path):
+    cbz(tmp_path / "lib/A/slow.cbz")
+    client.post("/api/queue", json={"paths": ["A/slow.cbz"]})
+    assert client.put("/api/database", json={"postgres": None}).status_code == 409
+
+
+def test_database_needs_a_session(sso):
+    assert sso.put("/api/database", json={"postgres": None}).status_code in (401, 403)

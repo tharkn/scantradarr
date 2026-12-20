@@ -463,8 +463,57 @@ function chooseFolder(title, start) {
   });
 }
 
+/* Its own form: switching database tests the connection and may copy everything. */
+function databaseForm(saved) {
+  const kind = h("select", { id: "db-kind", onchange: () => update() }, h("option", { value: "sqlite" }, "SQLite"), h("option", { value: "postgres" }, "PostgreSQL"));
+  const now = h("p.hint"), save = h("button.btn.primary", { type: "submit" }, "Save database"), inputs = {};
+  const field = (key, label, props = {}) => {
+    inputs[key] = h("input", { id: `db-${key}`, type: "text", spellcheck: "false", autocomplete: "off", oninput: () => update(), ...props });
+    return h("div.setting", {}, h("label", { for: `db-${key}` }, label), h("div.tools", {}, inputs[key]));
+  };
+  const server = h("div.pair", {}, field("host", "Host", { placeholder: "postgres.example.com" }), field("port", "Port", { inputmode: "numeric" }),
+    field("database", "Database name"), field("user", "User"), field("password", "Password", { type: "password", autocomplete: "new-password" }));
+  const password = h("p.hint");
+  const help = h("p.hint", {}, "Create the empty database and its user on the server first. The app makes its tables, and copies what SQLite holds the first time.");
+  const values = () => Object.fromEntries(Object.entries(inputs).map(([key, input]) => [key, key === "password" ? input.value : input.value.trim()]));
+  const start = () => ({ host: "", port: 5432, database: "scantradarr", user: "scantradarr", ...saved.postgres });
+  const changed = () => kind.value !== (saved.postgres ? "postgres" : "sqlite")
+    || (kind.value === "postgres" && (inputs.password.value !== "" || ["host", "port", "database", "user"].some((key) => values()[key] !== String(start()[key]))));
+  function update() {
+    const postgres = kind.value === "postgres";
+    server.hidden = password.hidden = help.hidden = !postgres;
+    save.disabled = !changed();
+  }
+  function fill() {
+    kind.value = saved.postgres ? "postgres" : "sqlite";
+    for (const key of ["host", "port", "database", "user"]) inputs[key].value = start()[key];
+    inputs.password.value = "";
+    inputs.password.disabled = saved.password_from_environment;
+    inputs.password.placeholder = saved.password_from_environment ? "Set by the environment" : saved.postgres?.has_password ? "Saved. Leave empty to keep it." : "";
+    password.textContent = saved.password_from_environment
+      ? "The password comes from the environment variable SCANTRADARR_POSTGRES_PASSWORD, so it can't be changed here."
+      : "The password is kept in config.yaml. If the environment variable SCANTRADARR_POSTGRES_PASSWORD is set, it is used instead.";
+    now.textContent = `In use: ${saved.database}`;
+    update();
+  }
+  const card = h("form.narrow.database", { onsubmit: (event) => { event.preventDefault(); attempt(async () => {
+    const postgres = kind.value === "postgres" ? { ...values(), port: Number(inputs.port.value), password: inputs.password.value || null } : null;
+    if (postgres && !(postgres.host && postgres.database && postgres.user)) throw new Error("Fill in the host, the database and the user.");
+    if (postgres && !(Number.isInteger(postgres.port) && postgres.port > 0 && postgres.port < 65536)) throw new Error("The port is a number between 1 and 65535.");
+    if (!postgres && !confirm("Go back to SQLite? Nothing is copied back: you will see the queue, glossaries and translations as they were in the SQLite file.")) return;
+    save.disabled = true;
+    try { saved = await api("/api/database", "PUT", { postgres }); } finally { update(); }
+    fill();
+    toast(saved.copied ? "Database saved, and everything copied into it" : "Database saved");
+  })(); } }, h("section.card", {}, h("h2", {}, "Database"), h("div.setting", {}, h("label", { for: "db-kind" }, "Keep the queue, glossaries and translations in"), h("div.tools", {}, kind), now),
+    server, password, help, save));
+  fill();
+  return { card, changed };
+}
+
 async function settingsScreen() {
   let saved = await api("/api/settings");
+  const database = databaseForm(saved);
   const field = (id, label, hint) => {
     const input = h("input", { id, type: "text", spellcheck: "false", autocomplete: "off", oninput: () => update() }), note = h("p.warning");
     input.value = saved[id];
@@ -506,8 +555,8 @@ async function settingsScreen() {
       h("p.hint", {}, `${supported()} A series can have its own language, chosen on its page.`))),
     h("section.card", {}, h("h2", {}, "Models"), h("div.setting", {}, h("label", { for: "models" }, "Models address"), h("div.tools", {}, models),
       h("p.hint", {}, "The models that find, read and erase the text are downloaded from here the first time they are needed, about 320 MB in all. No account is needed. The app refuses any file that isn't the one it expects."))),
-    h("p.hint", {}, `These settings are also in ${saved.config}. After editing that file by hand, restart the app.`), save));
-  dirty = changed;
+    h("p.hint", {}, `These settings are also in ${saved.config}. After editing that file by hand, restart the app.`), save), database.card);
+  dirty = () => changed() || database.changed();
   update();
 }
 

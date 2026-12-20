@@ -27,13 +27,13 @@ os.chmod("/usr/local/bin/claude", 0o755)
 PY
 
 COPY fonts/ fonts/
-COPY config.py languages.py model_files.py translate.py web.py ./
+COPY config.py db.py languages.py model_files.py translate.py web.py ./
 COPY static/ static/
 # Fails the build if something is missing.
 RUN SCANTRADARR_NO_LOGIN=1 SCANTRADARR_DATA=/tmp/check SCANTRADARR_LIBRARY=/tmp SCANTRADARR_OUT=/tmp python -c "import web" \
     && claude --version && rm -rf /tmp/check __pycache__
 
-# /library: English files (read only). /out: translated files. /data: settings, glossaries, cache, queue, models.
+# /library: English files (read only). /out: translated files. /data: settings, models, SQLite database.
 ENV SCANTRADARR_DATA=/data SCANTRADARR_LIBRARY=/library SCANTRADARR_OUT=/out HOME=/tmp DISABLE_AUTOUPDATER=1 PYTHONUNBUFFERED=1
 VOLUME /data
 EXPOSE 8000

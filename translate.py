@@ -25,7 +25,6 @@ edits win. They apply to chapters translated afterwards (or again, with --redo).
 import argparse
 import contextlib
 import copy
-import fcntl
 import functools
 import glob
 import hashlib
@@ -48,6 +47,8 @@ import onnxruntime as ort
 import pyphen
 from PIL import Image, ImageDraw, ImageFont
 
+import config
+import db
 import model_files
 from languages import ENGLISH, LANGUAGES
 
@@ -58,7 +59,9 @@ except ImportError:
     Vision = None
 
 HERE = Path(__file__).resolve().parent
-DATA = Path(os.environ.get("SCANTRADARR_DATA", HERE))  # work/, glossary/ and models/ live here
+DATA = Path(os.environ.get("SCANTRADARR_DATA", HERE))  # models/, the database and config.yaml live here
+CONFIG = Path(os.environ.get("SCANTRADARR_CONFIG") or DATA / "config.yaml")
+DB = db.Database(DATA, CONFIG)
 FONT = HERE / "fonts" / "ComicNeue-Bold.ttf"
 LOUD = HERE / "fonts" / "Bangers-Regular.ttf"  # shouts and skill names
 IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".avif"}
@@ -72,22 +75,6 @@ class Stop(Exception):
 
 class PlanLimit(Stop):
     pass
-
-
-def save_json(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(path.name + ".part")
-    partial.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n")
-    partial.replace(path)
-
-
-def load_json(path, default):
-    try:
-        return json.loads(path.read_text())
-    except FileNotFoundError:
-        return default
-    except json.JSONDecodeError as exc:
-        raise Stop(f"{path} is not valid JSON (line {exc.lineno}: {exc.msg}). Fix it and run again.")
 
 
 # ------------------------------------------------------------------- detect
@@ -373,7 +360,7 @@ def claude_problem(message):
 
 
 def claude(system, prompt, schema, model, folder, tools=""):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE"))
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE", "OIDC_", "SCANTRADARR_"))
            or k == "CLAUDE_CODE_OAUTH_TOKEN"}  # how the container signs in
     command = ["claude", "-p", "--model", model, "--system-prompt", system, "--tools", tools,
                "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
@@ -416,28 +403,38 @@ def plain(text):
 
 
 class Glossary:
-    """glossary/<language>/<series>.json: terms {English: translation}, address {"A -> B": "tu"}, notes [free text]."""
+    """One series in one language: terms {English: translation}, address {"A -> B": "tu"}, notes [free text],
+    chapters [files it has learned from]."""
 
     def __init__(self, series, lang):
-        self.lang = lang
-        self.path = DATA / "glossary" / lang / (re.sub(r'[\\/:*?"<>|]+', " -", series).strip()[:120] + ".json")
-        self.series = series
-        self.load()
+        self.series, self.lang = series.strip(), lang
+        with DB.reading() as run:
+            self.load(run)
 
-    def load(self):
-        self.data = {"series": self.series, "notes": [], "address": {}, "terms": {}, "chapters": []}
-        self.data.update(load_json(self.path, {}))
+    def load(self, run):
+        mine = " WHERE series = ? AND language = ?"
+        key = (self.series, self.lang)
+        head = run("SELECT notes, chapters FROM glossaries" + mine, key)
+        notes, chapters = map(json.loads, head[0]) if head else ([], [])
+        terms = sorted(run("SELECT en, text FROM terms" + mine, key), key=lambda t: plain(t[0]))
+        self.data = {"series": self.series, "notes": notes, "chapters": chapters, "terms": dict(terms),
+                     "address": dict(run("SELECT pair, form FROM address" + mine + " ORDER BY pair", key))}
 
     @contextlib.contextmanager
     def editing(self):
         """Reload, change, save, with other processes kept out."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.path.with_suffix(".lock"), "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self.load()
+        key, mine = (self.series, self.lang), " WHERE series = ? AND language = ?"
+        with DB.writing() as run:
+            self.load(run)
             yield self.data
-            self.data["terms"] = dict(sorted(self.data["terms"].items(), key=lambda t: plain(t[0])))
-            save_json(self.path, self.data)
+            for table, field, columns in (("terms", "terms", "en, text"), ("address", "address", "pair, form")):
+                run(f"DELETE FROM {table}" + mine, key)
+                run.many(f"INSERT INTO {table} (series, language, {columns}) VALUES (?, ?, ?, ?)",
+                         [(*key, *pair) for pair in self.data[field].items()])
+            run("INSERT INTO glossaries (series, language, notes, chapters) VALUES (?, ?, ?, ?) ON CONFLICT (series, language) "
+                "DO UPDATE SET notes = excluded.notes, chapters = excluded.chapters",
+                (*key, *(json.dumps(self.data[field], ensure_ascii=False) for field in ("notes", "chapters"))))
+        self.data["terms"] = dict(sorted(self.data["terms"].items(), key=lambda t: plain(t[0])))
 
     def prompt(self):
         shown = {k: self.data[k] for k in ("series", "notes", "address", "terms")}
@@ -461,7 +458,7 @@ class Glossary:
             if chapter not in data["chapters"]:
                 data["chapters"].append(chapter)
             print(f"  glossary: {len(terms) - before[0]} new term(s), {len(address) - before[1]} new form(s) of address, "
-                  f"{len(terms)} terms in {self.path.name}")
+                  f"{len(terms)} terms for {self.series}")
 
     def learn(self, translation, chapter, model):
         """Take terms from a chapter translated (and maybe corrected by hand) earlier."""
@@ -902,7 +899,6 @@ class Chapter:
         info = next((n for n in self.files if Path(n).name.lower() == "comicinfo.xml"), None)
         self.info = self.zip.read(info).decode("utf-8", "replace") if info else None
         self.series = series_name(self.info, self.path)
-        self.work = DATA / "work" / self.path.stem
 
     def page(self, name):
         return np.array(Image.open(io.BytesIO(self.zip.read(name))).convert("RGB"))
@@ -912,13 +908,41 @@ class Chapter:
 
     @property
     def analysis(self):
-        return load_json(self.work / "analysis.json", {})
+        return load_pages(self.path.stem)
 
     def translation(self, lang):
-        return load_json(self.translation_path(lang), {})
+        return load_lines(self.path.stem, lang)
 
-    def translation_path(self, lang):
-        return self.work / f"translation.{lang}.json"
+    def save(self, lang, translation, analysis=None):
+        with DB.writing() as run:
+            file = self.path.stem
+            if analysis is not None:
+                run("DELETE FROM pages WHERE file = ?", (file,))
+                run.many("INSERT INTO pages (file, page, position, blocks) VALUES (?, ?, ?, ?)",
+                         [(file, name, i, json.dumps(analysis[name], ensure_ascii=False))
+                          for i, name in enumerate(self.names) if name in analysis])
+            run("DELETE FROM lines WHERE file = ? AND language = ?", (file, lang))
+            run.many("INSERT INTO lines (file, language, block, position, en, text, skip) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     [(file, lang, key, i, line["en"], line["text"], int(line["skip"]))
+                      for i, (key, line) in enumerate(translation.items())])
+
+    def in_other_languages(self, lang):
+        with DB.reading() as run:
+            return bool(run("SELECT 1 FROM lines WHERE file = ? AND language <> ? LIMIT 1", (self.path.stem, lang)))
+
+
+def load_pages(file):
+    """{page: [text block]}"""
+    with DB.reading() as run:
+        return {page: json.loads(blocks) for page, blocks in
+                run("SELECT page, blocks FROM pages WHERE file = ? ORDER BY position", (file,))}
+
+
+def load_lines(file, lang):
+    """{block id: {en, text, skip}}"""
+    with DB.reading() as run:
+        return {key: {"en": en, "text": text, "skip": bool(skip)} for key, en, text, skip in
+                run("SELECT block, en, text, skip FROM lines WHERE file = ? AND language = ? ORDER BY position", (file, lang))}
 
 
 def progress(stage, done, total):
@@ -930,8 +954,10 @@ def progress(stage, done, total):
 def reuse(chapter, analysis, translation, lang):
     """Take pages already read, and maybe translated, in another file: a downloader may merge chapters into
     volumes. Returns how many pages needed nothing more."""
-    index, found = load_json(DATA / "pages.json", {}), 0
-    cache = {}
+    found, cache = 0, {}
+    with DB.reading() as run:
+        index = {key: (file, page) for name in chapter.names if name not in analysis for key in [chapter.print_of(name)]
+                 for file, page in run("SELECT file, page FROM prints WHERE print = ?", (key,))}
     for name in chapter.names:
         if name in analysis:
             continue
@@ -939,8 +965,7 @@ def reuse(chapter, analysis, translation, lang):
         if stem is None or stem == chapter.path.stem:
             continue
         if stem not in cache:
-            work = DATA / "work" / stem
-            cache[stem] = load_json(work / "analysis.json", {}), load_json(work / f"translation.{lang}.json", {})
+            cache[stem] = load_pages(stem), load_lines(stem, lang)
         blocks, lines = cache[stem][0].get(old_name), cache[stem][1]
         if blocks is None:
             continue
@@ -954,12 +979,11 @@ def reuse(chapter, analysis, translation, lang):
 
 def remember(chapter):
     """Index the finished pages by content, for reuse()."""
-    path = DATA / "pages.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    prints = {chapter.print_of(name): [chapter.path.stem, name] for name in chapter.names}
-    with open(path.with_suffix(".lock"), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        save_json(path, {**load_json(path, {}), **prints})
+    prints = {chapter.print_of(name): name for name in chapter.names}
+    with DB.writing() as run:
+        run.many("INSERT INTO prints (print, file, page) VALUES (?, ?, ?) "
+                 "ON CONFLICT (print) DO UPDATE SET file = excluded.file, page = excluded.page",
+                 [(key, chapter.path.stem, name) for key, name in prints.items()])
 
 
 def parts(pages, size=200):
@@ -1026,14 +1050,12 @@ def translate_chapter(path, output, model, net, lang, redo=False, series=None):
     analysis, translation = chapter.analysis, chapter.translation(lang)
     if redo:
         translation = {}
-        others = set(chapter.work.glob("translation.*.json")) - {chapter.translation_path(lang)}
-        if not others:  # the reading is shared: their lines point into it
+        if not chapter.in_other_languages(lang):  # the reading is shared: their lines point into it
             analysis = {}
     total = len(chapter.names)
 
     def save():
-        save_json(chapter.work / "analysis.json", {n: analysis[n] for n in chapter.names if n in analysis})
-        save_json(chapter.translation_path(lang), translation)
+        chapter.save(lang, translation, analysis)
 
     if not redo:
         found = reuse(chapter, analysis, translation, lang)
@@ -1170,5 +1192,5 @@ if __name__ == "__main__":
     except PlanLimit as limit:
         print(f"Claude plan limit: {limit}", file=sys.stderr)
         sys.exit(PLAN_LIMIT)
-    except Stop as problem:
+    except (Stop, db.Unavailable, config.ConfigError) as problem:
         sys.exit(str(problem))

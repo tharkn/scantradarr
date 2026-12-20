@@ -204,3 +204,10 @@ dialog h2 { font-size: 16px; }
 .language { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; margin-top: 14px; color: #c3c9d3; }
 .language select { width: auto; padding: 5px 8px; }
 .language span { font-size: 13px; }
+
+.database { margin-top: 36px; }
+.database .setting .hint { margin-top: 0; }
+.database .btn { margin-top: 18px; }
+.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 0 18px; }
+.pair .setting { margin-bottom: 14px; }
+input:disabled { opacity: .6; cursor: not-allowed; }

@@ -2,7 +2,8 @@
 
 Settings: config.yaml in the data folder (see config.py), also edited by the Settings screen.
 Environment:
-  SCANTRADARR_DATA      settings, glossaries, cached work, queue, models
+  SCANTRADARR_DATA      settings, models, and the SQLite database when there is no PostgreSQL (see db.py)
+  SCANTRADARR_POSTGRES_PASSWORD   used instead of the password in config.yaml
   SCANTRADARR_CONFIG    another place for config.yaml
   SCANTRADARR_LIBRARY, SCANTRADARR_OUT, SCANTRADARR_PATTERN, SCANTRADARR_LANGUAGE, SCANTRADARR_MODELS_URL
                         values for the settings that config.yaml doesn't have, so for the first start
@@ -36,16 +37,21 @@ from fastapi.staticfiles import StaticFiles
 from httpx import HTTPError
 from joserfc.errors import JoseError
 from PIL import Image
+from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
 import config
+import db
 import translate as T
 
 HERE = Path(__file__).resolve().parent
-CONFIG = Path(os.environ.get("SCANTRADARR_CONFIG") or T.DATA / "config.yaml")
+CONFIG = T.CONFIG
 try:
     saved, SERIES_LANGUAGE = config.load(CONFIG)  # SERIES_LANGUAGE: series that don't follow LANGUAGE
-except config.ConfigError as error:
+    os.environ.pop("SCANTRADARR_DATABASE", None)
+    T.DB.open()
+    os.environ["SCANTRADARR_DATABASE"] = json.dumps(T.DB.server)  # for translate.py
+except (config.ConfigError, db.Unavailable) as error:
     sys.exit(str(error))
 
 
@@ -167,16 +173,22 @@ def cover(series):
 
 class Queue:
     """One translation at a time, in a separate process: it frees the graphics
-    memory when it ends, and can be cancelled. Saved to disk at every change."""
+    memory when it ends, and can be cancelled. Saved in the database at every change."""
 
     def __init__(self):
-        self.path = T.DATA / "queue.json"
         self.lock = threading.RLock()
         self.wake = threading.Condition(self.lock)
         self.process = None
         self.closing = False
-        saved = T.load_json(self.path, {"items": [], "paused": None})
-        self.items, self.paused = saved["items"], saved["paused"]
+        self.load()
+
+    def load(self):
+        with T.DB.reading() as run:
+            self.stored = {key: (position, data) for key, position, data in
+                           run("SELECT id, position, data FROM queue ORDER BY position")}
+            paused = run("SELECT value FROM state WHERE key = 'paused'")
+        self.items = [json.loads(data) for _, data in self.stored.values()]
+        self.paused = json.loads(paused[0][0]) if paused else None
         for item in self.items:
             if item["state"] == "running":  # the app was restarted meanwhile
                 item["state"] = "waiting"
@@ -193,7 +205,23 @@ class Queue:
         self.thread.join(timeout=15)
 
     def save(self):
-        T.save_json(self.path, {"items": self.items, "paused": self.paused})
+        """Write the items that changed. If the database is away, the queue goes on in memory and the next save catches up."""
+        now, last = {}, 0
+        for item in self.items:
+            known = self.stored.get(item["id"])
+            last = known[0] if known and known[0] > last else last + 1  # positions only grow along the list
+            now[item["id"]] = (last, json.dumps(item, ensure_ascii=False))
+        try:
+            with T.DB.writing() as run:
+                run.many("DELETE FROM queue WHERE id = ?", [(key,) for key in self.stored.keys() - now.keys()])
+                run.many("INSERT INTO queue (id, position, data) VALUES (?, ?, ?) "
+                         "ON CONFLICT (id) DO UPDATE SET position = excluded.position, data = excluded.data",
+                         [(key, *value) for key, value in now.items() if self.stored.get(key) != value])
+                run("INSERT INTO state (key, value) VALUES ('paused', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    (json.dumps(self.paused),))
+            self.stored = now
+        except (db.Unavailable, config.ConfigError) as error:
+            print(f"The queue could not be saved. {error}", file=sys.stderr, flush=True)
 
     def view(self):
         with self.lock:
@@ -348,7 +376,7 @@ def correct(rel, page, lines):
         for key, line in lines.items():
             text = str(line.get("text", "")).strip()
             translation[key] = {"en": known[key]["text"], "text": text, "skip": bool(line.get("skip")) or not text}
-        T.save_json(chapter.translation_path(lang), translation)
+        chapter.save(lang, translation)
         env = {**os.environ}
         if queue.process:
             env["SCANTRADARR_CPU"] = "1"  # leave the graphics memory to the translation that is running
@@ -359,7 +387,7 @@ def correct(rel, page, lines):
         except subprocess.TimeoutExpired:
             problem = "it took more than 5 minutes"
         if problem:
-            T.save_json(chapter.translation_path(lang), before)
+            chapter.save(lang, before)
             raise HTTPException(500, f"The page could not be redrawn, so nothing was changed: {problem}")
 
 
@@ -382,7 +410,10 @@ def link_problem():
 def settings():
     return {"library": str(LIBRARY), "out": str(OUT), "library_missing": not LIBRARY.is_dir(),
             "out_missing": not OUT.is_dir(), "warning": link_problem(),
-            "language": LANGUAGE, "pattern": PATTERN, "models": MODELS_URL, "config": str(CONFIG)}
+            "language": LANGUAGE, "pattern": PATTERN, "models": MODELS_URL, "config": str(CONFIG),
+            "database": T.DB.where, "password_from_environment": bool(db.password_from_environment()),
+            "postgres": T.DB.server and {**{k: v for k, v in T.DB.server.items() if k != "password"},
+                                         "has_password": bool(T.DB.server["password"])}}
 
 
 def current():
@@ -606,6 +637,11 @@ async def stopped(_, problem):
     return JSONResponse({"detail": str(problem)}, 422)
 
 
+@app.exception_handler(db.Unavailable)
+def database_problem(request, error):
+    return JSONResponse({"detail": str(error)}, 503)
+
+
 @app.get("/healthz")
 def healthz():
     if not queue.thread.is_alive():
@@ -679,6 +715,48 @@ def put_settings(library: str = Body(), out: str = Body(), language: str = Body(
         os.environ["SCANTRADARR_MODELS_URL"] = address
         save_settings()
     return settings()
+
+
+class Server(BaseModel):
+    host: str = Field(min_length=1)
+    port: int = Field(ge=1, le=65535)
+    database: str = Field(min_length=1)
+    user: str = Field(min_length=1)
+    password: str | None = None  # left out: keep the one in config.yaml
+
+
+@app.put("/api/database")
+def put_database(postgres: Server | None = Body(embed=True)):
+    """Switch to a PostgreSQL server, or to SQLite with null. Nothing changes if it can't be used."""
+    server = postgres and {k: v.strip() if isinstance(v, str) and k != "password" else v for k, v in postgres.model_dump().items()}
+    with config_lock:
+        check_config()
+        if server:
+            now, typed = T.DB.server, server["password"]
+            if not all(server[k] for k in ("host", "database", "user")):
+                raise HTTPException(422, "Fill in the host, the database and the user.")
+            if typed and db.password_from_environment():
+                raise HTTPException(409, "The password is set by SCANTRADARR_POSTGRES_PASSWORD, so it can't be changed here.")
+            if not typed:
+                server["password"] = now and now["password"]
+                # a saved password is never sent to another server or user
+                if server["password"] and not db.password_from_environment() and any(
+                        now[k] != server[k] for k in ("host", "port", "user")):
+                    raise HTTPException(422, "Type the password again: the server or the user is not the same.")
+        with queue.wake:
+            if any(i["state"] in ("waiting", "running") for i in queue.items) or redrawing.locked():
+                raise HTTPException(409, "The database can only be changed while the queue is empty.")
+            before = T.DB.server
+            copied = T.DB.use(server)
+            try:
+                config.set_postgres(CONFIG, server and {k: v for k, v in server.items() if k != "password" or typed})
+            except (config.ConfigError, OSError) as error:
+                T.DB.server = before
+                raise HTTPException(500, f"The database was not changed: {CONFIG} could not be written ({error}).")
+            os.environ["SCANTRADARR_DATABASE"] = json.dumps(server)
+            queue.load()
+            queue.wake.notify_all()
+    return {**settings(), "copied": copied}
 
 
 @app.get("/api/languages")

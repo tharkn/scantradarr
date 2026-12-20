@@ -11,6 +11,7 @@ from ruamel.yaml.error import YAMLError
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
 TEXTS = ("library", "translated", "folder_names", "language", "models_url")
+POSTGRES = {"host": None, "port": 5432, "database": "scantradarr", "user": "scantradarr", "password": None}
 TEMPLATE = """\
 # Settings of Scantradarr. They can also be changed in the app, which then updates this file.
 # After editing it by hand, restart the app.
@@ -29,6 +30,17 @@ language:
 
 # Where the models are downloaded from.
 models_url:
+
+# Database. Without this section, the app keeps everything in a SQLite file, scantradarr.db, next to this one.
+# To use PostgreSQL, create an empty database and its user, remove the # below and restart the app: it makes its tables
+# and, the first time, copies what the SQLite file holds. This can also be done in the app, under Settings.
+# When the environment variable SCANTRADARR_POSTGRES_PASSWORD is set, it is used instead of the password here.
+# postgres:
+#   host: postgres.example.com
+#   port: 5432
+#   database: scantradarr
+#   user: scantradarr
+#   password: "secret"
 
 # Series with their own language:
 # series:
@@ -69,11 +81,48 @@ def read(path):
                     v is None or isinstance(v, dict) and set(v) <= {"language"} and isinstance(v.get("language", ""), str)
                     for v in value.values())):
                 raise ConfigError(f"{path}: under series, write the name of each series, then its language below it.")
+        elif key == "postgres":
+            check_postgres(path, value)
         elif key not in TEXTS:
-            raise ConfigError(f"{path}: unknown setting {key}. Settings: {', '.join(TEXTS)}, series.")
+            raise ConfigError(f"{path}: unknown setting {key}. Settings: {', '.join(TEXTS)}, postgres, series.")
         elif value is not None and not isinstance(value, str):
             raise ConfigError(f"{path}: {key} must be text. Put it between quotes.")
     return data
+
+
+def check_postgres(path, value):
+    if not isinstance(value, dict) or not value.get("host"):
+        raise ConfigError(f"{path}: postgres needs at least a host. Without PostgreSQL, remove the whole section.")
+    for key, setting in value.items():
+        if key not in POSTGRES:
+            raise ConfigError(f"{path}: unknown setting {key} under postgres. Settings: {', '.join(POSTGRES)}.")
+        if setting is not None and (not isinstance(setting, int) or isinstance(setting, bool) if key == "port"
+                                    else not isinstance(setting, str)):
+            raise ConfigError(f"{path}: {key} under postgres must be "
+                              + ("a number, without quotes." if key == "port" else "text. Put it between quotes."))
+
+
+def postgres(path):
+    """How to reach PostgreSQL, or None to use SQLite."""
+    section = read(path).get("postgres")
+    return section and {**POSTGRES, **{key: value for key, value in section.items() if value is not None}}
+
+
+def set_postgres(path, server):
+    """Write the postgres section, or remove it when server is None. Only the keys given in server are touched."""
+    data = read(path)
+    if server is None:
+        data.pop("postgres", None)
+    else:
+        if data.get("postgres") is None:
+            data["postgres"] = yaml().load("host: x")  # a block, not { }
+        section = data["postgres"]
+        for key in server:
+            if server[key] is None:
+                section.pop(key, None)
+            elif section.get(key) != server[key]:
+                section[key] = server[key] if key == "port" else DoubleQuotedScalarString(server[key])
+    write(path, data)
 
 
 def load(path):
@@ -88,8 +137,13 @@ def write(path, data):
     yaml().dump(data, text)
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(path.name + ".part")
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    if (data.get("postgres") or {}).get("password"):
+        mode = 0o600
     try:
+        partial.touch(0o600)
         partial.write_text(text.getvalue())
+        partial.chmod(mode)
         partial.replace(path)
     except OSError:  # a file mounted alone in a container can't be replaced, only written
         partial.unlink(missing_ok=True)

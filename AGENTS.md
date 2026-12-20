@@ -16,8 +16,10 @@ width (390 px), with no error in the console.
 - `web.py` runs `translate.py` as a separate process, one file at a time. It reads progress from lines starting with
   `@@` followed by JSON; exit code 75 means the Claude plan limit is reached.
 - The queue lives in the web process: one uvicorn worker only.
-- Data folder: `work/<file>/analysis.json` (the reading, shared by all languages), `work/<file>/translation.<lang>.json`,
-  `glossary/<lang>/<series>.json`, `config.yaml`, the queue, `session_key`, `models/`.
+- Data folder: `config.yaml`, `models/`, `covers/`, `session_key`, and `scantradarr.db` unless PostgreSQL is configured.
+- Database (`db.py`): queue, glossaries, and per file the reading (`pages`, shared by all languages) and the translation
+  (`lines`, one set per language). `web.py` and `translate.py` both open it, so a change is one `DB.writing()` block.
+  The web app picks the database when it starts or when Settings changes it, and hands it to `translate.py`.
 - Translations go to `<translated folder>/<pattern>/<same file name>`; the default pattern is `{series} {lang}`.
 - The language of a series is its own choice if it has one, otherwise the one in Settings. `language_of()` is the only
   place that decides it.
@@ -28,10 +30,13 @@ width (390 px), with no error in the console.
 - A file already in the target language is hardlinked, not translated.
 - Don't add a language unless the owner asks. Never write "French" in the code or the screens: take the name, the forms
   of address and the code from `languages.py`.
-- Changing a format in the data folder needs a conversion of what exists: translations cost the owner plan usage.
+- Changing a table needs a higher `VERSION` in `db.py` and a conversion of what exists: translations cost the owner plan
+  usage.
+- SQL must run on SQLite and PostgreSQL: `?` placeholders, `ON CONFLICT`, no feature of only one. Run the tests on both.
 - Every path and series name that comes from the browser is checked to stay inside its folder.
 - A setting of the Settings screen lives in `config.yaml`: add it to `config.py` (list and commented template), and write it
-  only through `save_settings()`, which keeps comments and edits made by hand. No secret goes in that file.
+  only through `save_settings()`, which keeps comments and edits made by hand. The only secret allowed there is the
+  PostgreSQL password, which the API never returns; `SCANTRADARR_POSTGRES_PASSWORD` wins over it and locks it.
 - Every route needs a session except those in `OPEN`. The page policy is `default-src 'self'`: no inline script or
   style, nothing loaded from another site.
 - No build step and no JavaScript framework. Add a dependency only when there is no reasonable way without it.

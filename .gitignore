@@ -10,6 +10,6 @@ models/
 # Data of the app: text of the manga, glossaries, settings, session key
 work/
 glossary/
-queue.json
 config.yaml
+scantradarr.db*
 session_key

@@ -1,6 +1,7 @@
 *
 !requirements.txt
 !config.py
+!db.py
 !model_files.py
 !fonts
 !translate.py

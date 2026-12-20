@@ -22,7 +22,7 @@ Only French is supported for now; `languages.py` says how to add a language.
 3. Claude translates the chapter, following the glossary.
 4. The English is erased (plain fill, or LaMa over drawings) and the translation is lettered in its place.
 
-Each step is kept in the data folder, so a stopped translation picks up where it was. Claude runs through Claude Code
+Each step is kept in the database, so a stopped translation picks up where it was. Claude runs through Claude Code
 and uses the limits of your Claude plan. The text of the pages, and crops of the unclear parts, are sent to Anthropic;
 everything else stays on your machine.
 
@@ -33,6 +33,7 @@ everything else stays on your machine.
 | `translate.py` | does the work; also usable alone, see `python translate.py --help` |
 | `web.py`, `static/` | the web app around it (FastAPI, plain HTML, CSS and JavaScript) |
 | `languages.py` | the languages |
+| `db.py` | the database: SQLite or PostgreSQL |
 | `config.py` | reads and writes `config.yaml` |
 | `model_files.py` | the models: names, checksums, download |
 | `AGENTS.md` | rules for AI agents that edit this project |
@@ -56,8 +57,7 @@ container runtime (driver 525 or newer), and the processor when there is none.
 
 ## Glossaries
 
-One per series folder and per language, in `glossary/<language>/<series folder>.json` of the data folder,
-edited on the series page.
+One per series folder and per language, edited on the series page.
 On the command line, name it with `--series "Hell Mode"`.
 
 ## Settings
@@ -82,7 +82,8 @@ Logins, keys and the places of things are environment variables:
 
 | Variable | Meaning |
 | --- | --- |
-| `SCANTRADARR_LIBRARY`, `SCANTRADARR_OUT`, `SCANTRADARR_DATA` | English files (read only), translated files, glossaries + cache + queue. `/library`, `/out`, `/data` in the container |
+| `SCANTRADARR_LIBRARY`, `SCANTRADARR_OUT`, `SCANTRADARR_DATA` | English files (read only), translated files, and what the app keeps: `config.yaml`, models, SQLite database. `/library`, `/out`, `/data` in the container |
+| `SCANTRADARR_POSTGRES_PASSWORD` | used instead of the PostgreSQL password in `config.yaml`, and locks it in Settings |
 | `SCANTRADARR_CONFIG` | another place for `config.yaml` |
 | `SCANTRADARR_PATTERN` | first value of the series folder names; default `{series} {lang}`, e.g. `Hell Mode FR` |
 | `SCANTRADARR_MODELS_URL` | first value of the models address; default: the public bucket of the project |
@@ -104,6 +105,32 @@ files already in the right language are hardlinked, and that fails between two s
 Without the sign-on settings the app refuses to start. `/healthz` is open, for health checks.
 Sessions last 12 hours; deleting `session_key` in the data folder signs everyone out.
 
+## Database
+
+The queue, the glossaries and the translations are in a database. There is nothing to set up: by default it is a SQLite
+file, `scantradarr.db` in the data folder.
+
+To use PostgreSQL (tested with 16), create an empty database and its user, then fill in Database in the Settings screen. The
+app tests the connection before it switches. Or add this to `config.yaml` and restart the app:
+
+```yaml
+postgres:
+  host: postgres.example.com
+  port: 5432                # these three can be left out when they are as here
+  database: scantradarr
+  user: scantradarr
+  password: "secret"
+```
+
+When the environment variable `SCANTRADARR_POSTGRES_PASSWORD` is set, it is used instead of that password, which can then
+not be changed in the app.
+
+The app makes its tables. The first time, it copies what the SQLite file holds, then no longer uses that file. Going back
+to SQLite does not copy anything back. If PostgreSQL can't be reached when the app starts, it stops and says why: it never
+falls back to SQLite, which would show old data.
+
+To back up the app, copy the data folder while the app is stopped, plus the PostgreSQL database if you use one.
+
 ## Models
 
 They are not in the image. The app downloads them into `models/` of the data folder the first time it needs them (about
@@ -117,6 +144,10 @@ the scopes `openid`, `profile` and `groups`.
 ## Tests
 
     .venv/bin/python -m pytest tests -q
+
+On SQLite by default. On PostgreSQL, with a database kept for this (its tables are deleted):
+
+    TEST_POSTGRES="host port database user password" .venv/bin/python -m pytest tests -q
 
 ## Licences of what it uses
 
