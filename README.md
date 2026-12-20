@@ -1,0 +1,101 @@
+# Scantradarr
+
+A self-hosted web app that translates English manga (CBZ files) and redraws the pages, in the style of the *arr apps.
+Only French is supported for now; `languages.py` says how to add a language.
+
+> **This project is fully AI-driven.** The code, the tests and this documentation are written by an AI (Claude Code)
+> from the owner's requests, and the translations are made by Claude. Nobody has reviewed the code line by line:
+> keep that in mind before you expose it or rely on it.
+
+## What it does
+
+- Shows the library as series, volumes and chapters, and translates what you pick, one file at a time.
+- Hardlinks files that are already in the right language instead of translating them.
+- Keeps one glossary per series and language (names, terms, tu or vous, style notes) and adds to it as it translates.
+- Shows original and translated pages side by side, to correct a line and redraw the page.
+- Never changes the files of the library.
+
+## How a file is translated
+
+1. A detector finds the speech bubbles and the text.
+2. The text is read by Apple Vision on a Mac, or RapidOCR on Linux. Claude reads what is unclear.
+3. Claude translates the chapter, following the glossary.
+4. The English is erased (plain fill, or LaMa over drawings) and the translation is lettered in its place.
+
+Each step is kept in the data folder, so a stopped translation picks up where it was. Claude runs through Claude Code
+and uses the limits of your Claude plan. The text of the pages, and crops of the unclear parts, are sent to Anthropic;
+everything else stays on your machine.
+
+## Files
+
+| | |
+| --- | --- |
+| `translate.py` | does the work; also usable alone, see `python translate.py --help` |
+| `web.py`, `static/` | the web app around it (FastAPI, plain HTML, CSS and JavaScript) |
+| `languages.py` | the languages |
+| `get_models.py` | downloads the models, with their checksums |
+| `AGENTS.md` | rules for AI agents that edit this project |
+
+## Run it on a Mac
+
+Needs Python 3.13 and [Claude Code](https://claude.com/claude-code), signed in.
+
+    python3.13 -m venv .venv
+    .venv/bin/pip install -r requirements-dev.txt
+    .venv/bin/python get_models.py
+    SCANTRADARR_NO_LOGIN=1 SCANTRADARR_LIBRARY=<english> SCANTRADARR_OUT=<translated> SCANTRADARR_DATA=<data> \
+      .venv/bin/uvicorn web:app --host 127.0.0.1 --port 8765
+
+`SCANTRADARR_NO_LOGIN=1` turns the sign-on off: never use it on an address others can reach.
+
+## Image
+
+On every push to `main`, GitHub Actions runs the tests, then builds `ghcr.io/tharkn/scantradarr` (amd64) with
+two tags: `latest`, and `sha-<commit>` to go back to a given version. It uses an NVIDIA card through the `nvidia`
+container runtime (driver 525 or newer), and the processor when there is none.
+
+## Glossaries
+
+One per series folder and per language, in `glossary/<language>/<series folder>.json` of the data folder,
+edited on the series page.
+On the command line, name it with `--series "Hell Mode"`.
+
+## Settings
+
+| Variable | Meaning |
+| --- | --- |
+| `SCANTRADARR_LIBRARY`, `SCANTRADARR_OUT`, `SCANTRADARR_DATA` | English files (read only), translated files, glossaries + cache + queue. `/library`, `/out`, `/data` in the container |
+| `SCANTRADARR_PATTERN` | first value of the series folder names; default `{series} {lang}`, e.g. `Hell Mode FR` |
+| `SCANTRADARR_LANGUAGE` | first value of the language in Settings; default `fr`, the only one for now |
+| `OIDC_ISSUER` | address of your OIDC provider, e.g. `https://sso.example.com` |
+| `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | from your OIDC provider |
+| `PUBLIC_URL` | address of the app, e.g. `https://scantradarr.example.com` |
+| `OIDC_GROUP` | only this group may sign in, e.g. `admins`; leave out for everyone with an account |
+| `CLAUDE_CODE_OAUTH_TOKEN` | from `claude setup-token` |
+| `CLAUDE_MODEL` | default `sonnet` |
+
+The two folders, the series folder names and the language can be changed in the app, under Settings; a series can have its own language,
+chosen on its page. These choices are kept in `settings.json` in the data
+folder and win over the variables. In the container, only mounted folders can be chosen.
+
+The library and the translated folder must be on the same disk and reached through **one** mounted folder
+(for example `/srv/media` as `/media`, with `SCANTRADARR_LIBRARY=/media/Mangas` and `SCANTRADARR_OUT="/media/Mangas Translated"`):
+files already in the right language are hardlinked, and that fails between two separate mounts.
+
+Without the sign-on settings the app refuses to start. `/healthz` is open, for health checks.
+Sessions last 12 hours; deleting `session_key` in the data folder signs everyone out.
+
+## Login
+
+The app supports OIDC login, with PKCE. At your provider, set the redirect address to `<PUBLIC_URL>/auth/callback` and allow
+the scopes `openid`, `profile` and `groups`.
+
+## Tests
+
+    .venv/bin/python -m pytest tests -q
+
+## Licences of what it uses
+
+Detector and LaMa models: Apache 2.0 ([ogkalu](https://huggingface.co/ogkalu)). Text mask model: from
+[manga-image-translator](https://github.com/zyddnys/manga-image-translator), GPL-3.0. Text reader: RapidOCR, Apache 2.0.
+Fonts: Comic Neue and Bangers, Open Font License (`fonts/`).

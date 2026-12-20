@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#21262f">
+<title>Scantradarr</title>
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/app.css">
+<aside>
+  <a class="name" href="#/"><img src="/icon.svg" alt="" width="28" height="28">Scantradarr</a>
+  <nav aria-label="Main">
+    <a href="#/" data-tab="library"><span>Library</span></a>
+    <div class="group-nav">
+      <button type="button" id="activity" aria-expanded="false" aria-controls="activity-links"><span>Activity</span> <b class="count"></b></button>
+      <div id="activity-links" hidden>
+        <a href="#/activity" data-tab="queue"><span>Queue</span> <b class="count"></b></a>
+        <a href="#/activity/history" data-tab="history"><span>History</span></a>
+      </div>
+    </div>
+    <a href="#/settings" data-tab="settings"><span>Settings</span></a>
+  </nav>
+  <div id="me"></div>
+</aside>
+<main id="view"></main>
+<div id="toast" role="status"></div>
+<noscript>This app needs JavaScript.</noscript>
+<script type="module" src="/app.js"></script>
+</html>

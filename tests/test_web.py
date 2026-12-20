@@ -1,0 +1,591 @@
+"""Web app tests: sign-on against a small OpenID provider, queue, review, glossary.
+Run: .venv/bin/python -m pytest tests -q"""
+
+import base64
+import hashlib
+import importlib
+import io
+import json
+import sys
+import threading
+import time
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+import pytest
+from authlib.jose import JsonWebKey, jwt
+from fastapi.testclient import TestClient
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+FAKE = '''
+import json, os, sys, time, zipfile
+source, target = sys.argv[1], sys.argv[3]
+print("@@" + json.dumps({"stage": "read", "done": 1, "total": 2}), flush=True)
+if "slow" in source: time.sleep(60)
+if "limit" in source and not os.path.exists(source + ".ok"):
+    open(source + ".ok", "w").close(); print("Claude plan limit: You've hit your limit"); sys.exit(75)
+if "broken" in source: print("This page is damaged"); sys.exit(1)
+if "login" in source: print("Claude Code: Invalid API key"); sys.exit(1)
+if "--pages" in sys.argv and "nodraw" in open(os.path.join(os.environ["SCANTRADARR_DATA"], "work", "A - Ch. 0001", "translation.fr.json")).read():
+    print("no drawing", file=sys.stderr); sys.exit(1)
+os.makedirs(os.path.dirname(target), exist_ok=True)
+open(target, "wb").write(open(source, "rb").read())
+print("Done")
+'''
+
+
+def cbz(path, pages=2):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as z:
+        for i in range(1, pages + 1):
+            image = io.BytesIO()
+            Image.new("RGB", (60, 90), (i * 20, 255, 255)).save(image, "JPEG")
+            z.writestr(f"{i:03}.jpg", image.getvalue())
+
+
+class Provider(BaseHTTPRequestHandler):
+    key = JsonWebKey.generate_key("RSA", 2048, {"kid": "k1"}, is_private=True)
+    groups, codes, bad_nonce, sub = ["admins"], {}, False, "u1"
+
+    def log_message(self, *_):
+        pass
+
+    def reply(self, data, status=200):
+        body = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        if self.path.startswith("/.well-known"):
+            self.reply({"issuer": base, "authorization_endpoint": base + "/authorize", "token_endpoint": base + "/token",
+                        "userinfo_endpoint": base + "/userinfo", "jwks_uri": base + "/jwks",
+                        "id_token_signing_alg_values_supported": ["RS256"]})
+        elif self.path == "/jwks":
+            self.reply({"keys": [self.key.as_dict(is_private=False)]})
+        elif self.path == "/userinfo":
+            assert self.headers["Authorization"] == "Bearer at"
+            self.reply({"sub": self.sub, "name": "Test Person", "groups": self.groups})
+
+    def do_POST(self):
+        form = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        asked = self.codes.pop(form["code"][0], None)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(form["code_verifier"][0].encode()).digest()).rstrip(b"=").decode()
+        login = base64.b64decode(self.headers["Authorization"].split()[1]).decode()
+        if not asked or challenge != asked["code_challenge"] or login != "manga:s3cret":
+            return self.reply({"error": "invalid_grant"}, 400)
+        now = int(time.time())
+        claims = {"iss": f"http://127.0.0.1:{self.server.server_port}", "aud": "manga", "sub": "u1", "iat": now, "exp": now + 300,
+                  "nonce": "wrong" if self.bad_nonce else asked["nonce"]}
+        token = jwt.encode({"alg": "RS256", "kid": "k1"}, claims, self.key).decode()
+        self.reply({"access_token": "at", "token_type": "Bearer", "expires_in": 300, "id_token": token})
+
+
+@pytest.fixture(scope="module")
+def provider():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+
+
+@pytest.fixture
+def load(tmp_path, monkeypatch):
+    """Import web.py with fresh settings and folders."""
+    def go(**settings):
+        for key in ("SCANTRADARR_NO_LOGIN", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL", "OIDC_GROUP"):
+            monkeypatch.delenv(key, raising=False)
+        for key, value in {"SCANTRADARR_DATA": tmp_path / "data", "SCANTRADARR_LIBRARY": tmp_path / "lib", "SCANTRADARR_OUT": tmp_path / "out", **settings}.items():
+            monkeypatch.setenv(key, str(value))
+        for name in ("translate", "web"):
+            sys.modules.pop(name, None)
+        web = importlib.import_module("web")
+        (tmp_path / "fake.py").write_text(FAKE)
+        web.COMMAND[:] = [sys.executable, str(tmp_path / "fake.py")]
+        return web
+    for name in ("A - Ch. 0001", "A - Ch. 0002.5", "A - Vol. 03"):
+        cbz(tmp_path / "lib" / "A" / f"{name}.cbz")
+    return go
+
+
+@pytest.fixture
+def client(load):
+    web = load(SCANTRADARR_NO_LOGIN="1")
+    with TestClient(web.app) as c:
+        c.web = web
+        yield c
+
+
+def until(check, seconds=10):
+    end = time.time() + seconds
+    while time.time() < end:
+        if result := check():
+            return result
+        time.sleep(0.02)
+    raise AssertionError("timed out")
+
+
+def state(client, rel):
+    return next((i["state"] for i in client.get("/api/queue").json()["items"] if i["path"] == rel), None)
+
+
+# ---------------------------------------------------------------- sign-on
+
+@pytest.fixture
+def sso(load, provider):
+    Provider.groups, Provider.bad_nonce, Provider.sub = ["admins"], False, "u1"
+    web = load(OIDC_ISSUER=provider, OIDC_CLIENT_ID="manga", OIDC_CLIENT_SECRET="s3cret", PUBLIC_URL="https://scantradarr.test", OIDC_GROUP="admins")
+    with TestClient(web.app, base_url="https://scantradarr.test", follow_redirects=False) as c:
+        yield c
+
+
+def sign_in(c, **changes):
+    asked = {k: v[0] for k, v in parse_qs(urlsplit(c.get("/login").headers["location"]).query).items()}
+    assert asked["code_challenge_method"] == "S256" and asked["redirect_uri"] == "https://scantradarr.test/auth/callback"
+    assert set(asked["scope"].split()) == {"openid", "profile", "groups"}
+    Provider.codes["c1"] = asked
+    return c.get("/auth/callback?" + urlencode({"code": "c1", "state": asked["state"], **changes}))
+
+
+def test_everything_needs_a_session(sso):
+    assert sso.get("/api/library").status_code == 401
+    assert sso.post("/api/queue", json={"paths": []}).status_code == 401
+    for path in ("/", "/app.js", "/index.html", "/api"):
+        assert sso.get(path).headers.get("location") == "/login", path
+    assert sso.get("/healthz").status_code == 200 and sso.get("/login.css").status_code == 200
+
+
+def test_sign_in_and_out(sso):
+    reply = sign_in(sso)
+    assert reply.headers["location"] == "/"
+    cookie = reply.headers["set-cookie"].lower()
+    assert "httponly" in cookie and "secure" in cookie and "samesite=lax" in cookie
+    assert sso.get("/api/me").json() == {"name": "Test Person", "login": True}
+    sso.post("/logout")
+    assert sso.get("/api/me").status_code == 401
+
+
+def test_refused_sign_ins(sso):
+    assert sign_in(sso, state="forged").status_code == 401
+    Provider.bad_nonce = True
+    with_bad_nonce = sign_in(sso)
+    assert with_bad_nonce.status_code == 401
+    Provider.bad_nonce, Provider.sub = False, "someone-else"
+    assert sign_in(sso).status_code == 401
+    Provider.sub, Provider.groups = "u1", None
+    assert sign_in(sso).status_code == 403
+    assert sso.get("/auth/callback?error=access_denied&state=x").status_code == 401
+    assert sso.get("/api/me").status_code == 401
+
+
+def test_session_expires(sso, monkeypatch):
+    sign_in(sso)
+    real = time.time()
+    monkeypatch.setattr("web.time.time", lambda: real + 13 * 3600)
+    assert sso.get("/api/me").status_code == 401
+
+
+def test_other_sites_cannot_post(sso):
+    sign_in(sso)
+    assert sso.post("/api/queue/resume", headers={"Origin": "https://evil.test"}).status_code == 403
+    assert sso.post("/api/queue/resume", headers={"Origin": "https://scantradarr.test"}).status_code == 200
+
+
+def test_refuses_to_start_without_settings(load):
+    with pytest.raises(SystemExit, match="OIDC_ISSUER"):
+        load()
+
+
+# ------------------------------------------------------- library and queue
+
+def test_library(client, tmp_path):
+    cbz(tmp_path / "out" / "A FR" / "A - Ch. 0001.cbz")
+    cbz(tmp_path / "out" / "A FR" / "A - Ch. 0009.cbz")
+    (series,) = client.get("/api/library").json()
+    assert [(f["label"], f["translated"]) for f in series["files"]] == [("Vol. 3", False), ("Ch. 1", True), ("Ch. 2.5", False)]
+    assert [f["label"] for f in series["orphans"]] == ["Ch. 9"]
+    assert client.delete("/api/translated", params={"path": "A/A - Ch. 0001.cbz"}).status_code == 409
+    assert client.delete("/api/translated", params={"path": "A/A - Ch. 0009.cbz"}).status_code == 200
+
+
+def test_cover(client):
+    for _ in range(2):
+        assert client.get("/api/cover", params={"series": "A"}).headers["content-type"] == "image/jpeg"
+    for name in ("..", "../data", "B", "", "A/../.."):
+        assert client.get("/api/cover", params={"series": name}).status_code == 404
+
+
+def test_paths_stay_inside(client, tmp_path):
+    cbz(tmp_path / "secret.cbz")
+    for path in ("../secret.cbz", str(tmp_path / "secret.cbz"), "A"):
+        assert client.post("/api/queue", json={"paths": [path]}).status_code == 404
+        assert client.get("/api/page", params={"path": path, "name": "001.jpg", "side": "translated"}).status_code == 404
+        assert client.delete("/api/translated", params={"path": path}).status_code in (404, 409)
+    for name in ("..", ".", "", "../data", "B", "A/../A"):
+        assert client.get("/api/glossary", params={"series": name}).status_code == 404, name
+
+
+def test_queue_runs_in_order(client, tmp_path):
+    rels = ["A/A - Ch. 0001.cbz", "A/A - Vol. 03.cbz"]
+    client.post("/api/queue", json={"paths": rels})
+    until(lambda: all(state(client, r) == "done" for r in rels))
+    assert all((tmp_path / "out" / r.replace("A/", "A FR/")).is_file() for r in rels)
+
+
+def test_failure_does_not_stop_the_queue(client, tmp_path):
+    cbz(tmp_path / "lib/A/broken.cbz")
+    client.post("/api/queue", json={"paths": ["A/broken.cbz", "A/A - Ch. 0001.cbz"]})
+    until(lambda: state(client, "A/A - Ch. 0001.cbz") == "done")
+    item = client.get("/api/queue").json()["items"][0]
+    assert (item["state"], item["message"]) == ("failed", "This page is damaged")
+
+
+def test_plan_limit_pauses_then_resumes(client, tmp_path):
+    cbz(tmp_path / "lib/A/limit.cbz")
+    client.post("/api/queue", json={"paths": ["A/limit.cbz"]})
+    paused = until(lambda: client.get("/api/queue").json()["paused"])
+    assert "limit" in paused["message"] and paused["until"] > time.time() + 60
+    assert state(client, "A/limit.cbz") == "waiting"
+    client.post("/api/queue/resume")
+    until(lambda: state(client, "A/limit.cbz") == "done")
+
+
+def test_sign_in_problem_pauses_until_fixed(client, tmp_path):
+    cbz(tmp_path / "lib/A/login.cbz")
+    client.post("/api/queue", json={"paths": ["A/login.cbz", "A/A - Ch. 0001.cbz"]})
+    assert until(lambda: client.get("/api/queue").json()["paused"])["until"] is None
+    assert state(client, "A/A - Ch. 0001.cbz") == "waiting"
+
+
+def test_cancel_running(client, tmp_path):
+    cbz(tmp_path / "lib/A/slow.cbz")
+    client.post("/api/queue", json={"paths": ["A/slow.cbz", "A/A - Ch. 0001.cbz"]})
+    item = until(lambda: next((i for i in client.get("/api/queue").json()["items"] if i["state"] == "running" and i["total"]), None))
+    process = client.web.queue.process
+    client.delete(f"/api/queue/{item['id']}")
+    until(lambda: state(client, "A/A - Ch. 0001.cbz") == "done")
+    assert process.poll() is not None and state(client, "A/slow.cbz") is None
+
+
+def test_restart_keeps_the_queue(load, tmp_path):
+    cbz(tmp_path / "lib/A/slow.cbz")
+    web = load(SCANTRADARR_NO_LOGIN="1")
+    with TestClient(web.app) as c:
+        c.post("/api/queue", json={"paths": ["A/slow.cbz", "A/A - Ch. 0001.cbz"]})
+        until(lambda: state(c, "A/slow.cbz") == "running" and web.queue.process)
+    saved = json.loads((tmp_path / "data/queue.json").read_text())["items"]
+    assert [i["state"] for i in saved] == ["waiting", "waiting"]
+
+
+# ------------------------------------------------------ review and glossary
+
+@pytest.fixture
+def done(client, tmp_path):
+    rel, work = "A/A - Ch. 0001.cbz", tmp_path / "data/work/A - Ch. 0001"
+    work.mkdir(parents=True)
+    block = {"id": "001-1", "box": [1, 2, 30, 40], "bubble": None, "text": "Hello Hero", "confidence": 1, "lines": [[1, 2, 30, 40]]}
+    (work / "analysis.json").write_text(json.dumps({"001.jpg": [block], "002.jpg": []}))
+    (work / "translation.fr.json").write_text(json.dumps({"001-1": {"en": "Hello Hero", "text": "Salut", "skip": False}}))
+    (tmp_path / "data/glossary/fr").mkdir(parents=True)
+    (tmp_path / "data/glossary/fr/A.json").write_text(json.dumps({"series": "A", "terms": {"Hero": "Héros"}, "address": {}, "notes": [], "chapters": []}))
+    cbz(tmp_path / "out" / rel.replace("A/", "A FR/"))
+    return rel
+
+
+def test_review_and_correct(client, done, tmp_path):
+    line = client.get("/api/review", params={"path": done}).json()["pages"][0]["lines"][0]
+    assert line["text"] == "Salut" and line["warning"] == "The glossary says Hero = Héros"
+    fixed = client.put("/api/review", json={"path": done, "page": "001.jpg", "lines": {"001-1": {"text": "Salut, héros", "skip": False}}})
+    line = fixed.json()["pages"][0]["lines"][0]
+    assert line["text"] == "Salut, héros" and line["warning"] is None
+    assert client.put("/api/review", json={"path": done, "page": "001.jpg", "lines": {"nope": {"text": "x"}}}).status_code == 404
+    assert client.get("/api/page", params={"path": done, "name": "001.jpg", "side": "translated"}).headers["content-type"] == "image/jpeg"
+
+
+def test_failed_redraw_changes_nothing(client, done, tmp_path):
+    file = tmp_path / "data/work/A - Ch. 0001/translation.fr.json"
+    before = json.loads(file.read_text())
+    reply = client.put("/api/review", json={"path": done, "page": "001.jpg", "lines": {"001-1": {"text": "nodraw", "skip": False}}})
+    assert reply.status_code == 500 and "nothing was changed" in reply.json()["detail"]
+    assert json.loads(file.read_text()) == before
+
+
+def test_glossary_edits_merge_with_a_running_translation(client, done, tmp_path):
+    T = client.web.T
+    running = T.Glossary("A", "fr")  # loaded before the edit
+    client.patch("/api/glossary?series=A", json={"terms": {"Hero": "Héroïne", "Sword": "Épée"}, "address": {"A -> B": "tu"}, "notes": ["n", " "]})
+    running.add({"terms": [{"en": "Hero", "text": "Héros"}, {"en": "Shield", "text": "Bouclier"}], "address": []}, "ch2")
+    data = client.get("/api/glossary?series=A").json()
+    assert data["terms"] == {"Hero": "Héroïne", "Shield": "Bouclier", "Sword": "Épée"}
+    assert data["address"] == {"A -> B": "tu"} and data["notes"] == ["n"]
+    client.patch("/api/glossary?series=A", json={"terms": {"Sword": None}})
+    assert "Sword" not in client.get("/api/glossary?series=A").json()["terms"]
+    assert client.patch("/api/glossary?series=A", json={"address": {"A -> B": "du"}}).status_code == 422
+
+
+# ---------------------------------------------------------------- pipeline
+
+def test_parts_never_split_a_page(load):
+    T = load(SCANTRADARR_NO_LOGIN="1").T
+    pages = [(f"p{i}", [0] * 9) for i in range(100)]
+    runs = T.parts(pages)
+    assert [p for r in runs for p in r] == pages and all(120 <= sum(len(b) for _, b in r) <= 260 for r in runs)
+    assert T.parts([("a", [])]) == [] and len(T.parts(pages[:20])) == 1
+
+
+def test_volume_reuses_chapter_pages_and_resumes(load, tmp_path, monkeypatch):
+    T = load(SCANTRADARR_NO_LOGIN="1").T
+    read, calls = [], []
+
+    def fake_read(pages, keys, net, model, tick):
+        read.extend(pages)
+        return {n: [{"id": f"{keys[n]}-1", "box": [1, 1, 9, 9], "bubble": None, "text": n, "confidence": 1, "lines": []}] for n in pages}
+
+    def fake_claude(system, prompt, *_, **__):
+        calls.append(prompt)
+        if len(calls) == 2:
+            raise T.PlanLimit("limit")
+        blocks = json.loads(prompt.split("Blocks:\n")[1])
+        return {"blocks": [{"id": b["id"], "text": "fr " + b["id"], "skip": False} for b in blocks], "terms": [{"en": "x", "text": "y"}], "address": []}
+
+    monkeypatch.setattr(T, "analyse", fake_read)
+    monkeypatch.setattr(T, "already_in", lambda *_: False)
+    monkeypatch.setattr(T, "claude", fake_claude)
+    monkeypatch.setattr(T, "letter", lambda page, *_: (Image.fromarray(page), []))
+    net = lambda name: None
+    lib = tmp_path / "lib/A"
+    T.translate_chapter(lib / "A - Ch. 0001.cbz", tmp_path / "out/1.cbz", "m", net, "fr")
+    with zipfile.ZipFile(lib / "A - Ch. 0001.cbz") as ch, zipfile.ZipFile(lib / "A - Vol. 01.cbz", "w") as vol:
+        vol.writestr("0001-0001.jpg", ch.read("001.jpg"))
+        vol.writestr("0001-0002.jpg", ch.read("002.jpg"))
+        new = io.BytesIO()
+        Image.new("RGB", (50, 50), "red").save(new, "JPEG")
+        vol.writestr("0002-0001.jpg", new.getvalue())
+    read.clear()
+    with pytest.raises(T.PlanLimit):
+        T.translate_chapter(lib / "A - Vol. 01.cbz", tmp_path / "out/v.cbz", "m", net, "fr")
+    assert read == ["0002-0001.jpg"] and not (tmp_path / "out/v.cbz").exists()
+    T.translate_chapter(lib / "A - Vol. 01.cbz", tmp_path / "out/v.cbz", "m", net, "fr")
+    assert read == ["0002-0001.jpg"], "pages are read once"
+    assert T.Chapter(lib / "A - Vol. 01.cbz").translation("fr")["0001-0002-1"]["text"] == "fr 002-1"
+    assert "fr 002-1" in calls[-1], "the lines just before are given as context"
+
+
+@pytest.mark.parametrize("text,limit", [("You've hit your session limit · resets 3pm", True), ("Claude usage limit reached", True),
+                                        ("Invalid API key · Please run /login", False), ("Prompt is too long", False)])
+def test_limit_messages(load, text, limit):
+    T = load(SCANTRADARR_NO_LOGIN="1").T
+    assert isinstance(T.claude_problem(text), T.PlanLimit) == limit
+
+
+def test_avif_pages_are_kept(load, tmp_path, monkeypatch):
+    T = load(SCANTRADARR_NO_LOGIN="1").T
+    path = tmp_path / "lib/A/A - Ch. 0005.cbz"
+    with zipfile.ZipFile(path, "w") as z:
+        for name, kind in (("1.webp", "WEBP"), ("2.avif", "AVIF")):
+            image = io.BytesIO()
+            Image.new("RGB", (60, 90), "white").save(image, kind)
+            z.writestr(name, image.getvalue())
+    chapter = T.Chapter(path)
+    assert chapter.names == ["1.webp", "2.avif"]
+    monkeypatch.setattr(T, "letter", lambda page, *_: (Image.fromarray(page), []))
+    T.write(chapter, tmp_path / "o.cbz", chapter.zip, chapter.names, None, "fr", lambda i: None)
+    with zipfile.ZipFile(tmp_path / "o.cbz") as z:
+        assert [Image.open(io.BytesIO(z.read(n))).format for n in z.namelist()] == ["WEBP", "AVIF"]
+
+
+@pytest.mark.parametrize("line,linked", [("Je ne sais pas ce que tu veux, mais c'est la vie", True), ("I do not know what you want but that is the way", False)])
+def test_french_files_are_linked(load, tmp_path, monkeypatch, line, linked):
+    web = load(SCANTRADARR_NO_LOGIN="1")
+    T, rel = web.T, "A/A - Vol. 03.cbz"
+    made = tmp_path / "out/A FR/A - Vol. 03.cbz"
+    monkeypatch.setattr(T, "detect", lambda net, page: ([], [[1, 1, 9, 9]]))
+    monkeypatch.setattr(T, "ocr", lambda page, box: (line, 1.0, []))
+    asked = []
+    monkeypatch.setattr(T, "analyse", lambda pages, *_: asked.append(1) or {n: [] for n in pages})
+    monkeypatch.setattr(T, "letter", lambda page, *_: (None, []))
+    for _ in range(2):  # linking again is harmless
+        T.translate_chapter(tmp_path / "lib" / rel, made, "m", lambda name: None, "fr")
+    assert made.samefile(tmp_path / "lib" / rel) == linked == (not asked)
+    assert not list((tmp_path / "out").rglob("*.part"))
+    item = next(f for f in web.library()[0]["files"] if f["path"] == rel)
+    assert item["translated"] and item["linked"] == linked
+    original = (tmp_path / "lib" / rel).read_bytes()
+    T.translate_chapter(tmp_path / "lib" / rel, made, "m", lambda name: None, "fr", redo=True)
+    assert asked and not made.samefile(tmp_path / "lib" / rel)
+    assert (tmp_path / "lib" / rel).read_bytes() == original, "the library file is never written to"
+
+
+# ---------------------------------------------------------------- settings
+
+def test_change_folders(load, tmp_path):
+    cbz(tmp_path / "other/B/B - Ch. 0001.cbz")
+    web = load(SCANTRADARR_NO_LOGIN="1")
+    with TestClient(web.app) as c:
+        now = c.get("/api/settings").json()
+        assert now["library"] == str(tmp_path / "lib") and not now["out_missing"] and now["warning"] is None
+        reply = c.put("/api/settings", json={"library": str(tmp_path / "other"), "out": str(tmp_path / "Mangas FR"), "language": "fr", "pattern": "{series} {lang}"})
+        assert reply.status_code == 200 and (tmp_path / "Mangas FR").is_dir()
+        assert not list((tmp_path / "Mangas FR").iterdir()), "the link test leaves nothing behind"
+        assert [s["name"] for s in c.get("/api/library").json()] == ["B"]
+        c.post("/api/queue", json={"paths": ["B/B - Ch. 0001.cbz"]})
+        until(lambda: state(c, "B/B - Ch. 0001.cbz") == "done")
+        assert (tmp_path / "Mangas FR/B FR/B - Ch. 0001.cbz").is_file()
+    assert load(SCANTRADARR_NO_LOGIN="1").LIBRARY == tmp_path / "other", "kept after a restart"
+
+
+def test_bad_folders_are_refused(client, tmp_path):
+    lib, out = str(tmp_path / "lib"), str(tmp_path / "out")
+    for library, french in ((str(tmp_path / "nope"), out), ("lib", out), ("", out), (lib, lib), (lib, lib + "/FR"), (lib + "/A", lib),
+                            (lib, str(tmp_path / "no/such/tree")), (lib, str(tmp_path / "data/x")), (lib, "/")):
+        assert client.put("/api/settings", json={"library": library, "out": french, "language": "fr", "pattern": "{series} {lang}"}).status_code == 422, (library, french)
+    assert client.get("/api/settings").json()["library"] == lib and not (tmp_path / "no").exists()
+
+
+def test_folders_wait_for_the_queue(client, tmp_path):
+    cbz(tmp_path / "lib/A/slow.cbz")
+    client.post("/api/queue", json={"paths": ["A/slow.cbz"]})
+    until(lambda: state(client, "A/slow.cbz") == "running")
+    body = {"library": str(tmp_path / "lib"), "out": str(tmp_path / "out2"), "language": "fr", "pattern": "{series} {lang}"}
+    assert client.put("/api/settings", json=body).status_code == 409 and not (tmp_path / "out2").exists()
+
+
+def test_link_warning(client, monkeypatch):
+    def refuse(*_):
+        raise OSError(18, "Cross-device link")
+    monkeypatch.setattr(client.web.os, "link", refuse)
+    assert "Cross-device" in client.get("/api/settings").json()["warning"]
+
+
+def test_folder_list(client, tmp_path):
+    found = client.get("/api/folders", params={"path": str(tmp_path / "lib")}).json()
+    assert found == {"path": str(tmp_path / "lib"), "parent": str(tmp_path), "folders": ["A"]}
+    assert client.get("/api/folders", params={"path": str(tmp_path / "lib/gone/x")}).json()["path"] == str(tmp_path / "lib")
+
+
+def test_settings_need_a_session(sso):
+    assert sso.get("/api/settings").status_code == 401 and sso.get("/api/folders").status_code == 401
+
+
+def test_glossary_belongs_to_the_series_folder(client, load, tmp_path, monkeypatch):
+    """Files naming their series differently share one glossary, which can be filled in beforehand."""
+    assert client.get("/api/glossary?series=A").json()["terms"] == {}
+    assert not (tmp_path / "data/glossary").exists(), "looking at it creates nothing"
+    client.patch("/api/glossary?series=A", json={"terms": {"Hero": "Héros"}})
+    T, asked = client.web.T, []
+    monkeypatch.setattr(T, "already_in", lambda *_: False)
+    monkeypatch.setattr(T, "analyse", lambda pages, keys, *_: {n: [{"id": f"{keys[n]}-1", "text": "Hi Hero", "box": [1, 1, 9, 9], "bubble": None, "lines": []}] for n in pages})
+    monkeypatch.setattr(T, "letter", lambda page, *_: (None, []))
+
+    def fake_claude(system, prompt, *_, **__):
+        asked.append(prompt)
+        return {"blocks": [{"id": b["id"], "text": "Salut", "skip": False} for b in json.loads(prompt.split("Blocks:\n")[1])], "terms": [{"en": "Sword", "text": "Épée"}], "address": []}
+
+    monkeypatch.setattr(T, "claude", fake_claude)
+    T.translate_chapter(tmp_path / "lib/A/A - Vol. 03.cbz", tmp_path / "out/x.cbz", "m", lambda n: None, "fr", series="A")
+    assert "Héros" in asked[0]
+    assert client.get("/api/glossary?series=A").json()["terms"] == {"Hero": "Héros", "Sword": "Épée"}
+    assert [p.name for p in (tmp_path / "data/glossary").rglob("*.json")] == ["A.json"]
+
+
+# ---------------------------------------------------------------- language
+
+def test_language_default_and_per_series(load, tmp_path, monkeypatch):
+    """Only French ships; a made-up second language shows the two settings work."""
+    web = load(SCANTRADARR_NO_LOGIN="1")
+    monkeypatch.setitem(web.T.LANGUAGES, "xx", {**web.T.LANGUAGES["fr"], "name": "Test", "forms": ("a", "b")})
+    with TestClient(web.app) as c:
+        of = lambda: (lambda s: (s["language"], s["own_language"]))(c.get("/api/library").json()[0])
+        assert c.get("/api/languages").json()["default"] == "fr" and of() == ("fr", False)
+        c.patch("/api/glossary?series=A", json={"terms": {"Hero": "Héros"}})
+        assert c.put("/api/series", json={"series": "A", "language": "xx"}).json() == {"language": "xx", "own_language": True}
+        assert of() == ("xx", True) and web.language_of("other") == "fr"
+        assert c.get("/api/glossary?series=A").json()["terms"] == {}, "one glossary per series and language"
+        c.patch("/api/glossary?series=A", json={"terms": {"Hero": "Xero"}, "address": {"A -> B": "b"}})
+        assert c.patch("/api/glossary?series=A", json={"address": {"A -> B": "tu"}}).status_code == 422
+        assert c.post("/api/queue", json={"paths": ["A/A - Vol. 03.cbz"]}).json()["items"][0]["language"] == "xx"
+        until(lambda: state(c, "A/A - Vol. 03.cbz") == "done")
+        c.put("/api/series", json={"series": "A", "language": None})
+        assert of() == ("fr", False) and c.get("/api/glossary?series=A").json()["terms"] == {"Hero": "Héros"}
+        body = {k: c.get("/api/settings").json()[k] for k in ("library", "out", "pattern")}
+        assert c.put("/api/settings", json={**body, "language": "xx"}).json()["language"] == "xx" and of() == ("xx", False)
+        assert c.put("/api/settings", json={**body, "language": "fr"}).status_code == 200
+        c.put("/api/series", json={"series": "A", "language": "fr"})
+    assert sorted(str(p.relative_to(tmp_path / "data/glossary")) for p in (tmp_path / "data/glossary").rglob("*.json")) == ["fr/A.json", "xx/A.json"]
+    assert load(SCANTRADARR_NO_LOGIN="1").SERIES_LANGUAGE == {"A": "fr"}, "kept after a restart"
+
+
+def test_other_languages_are_refused(client, tmp_path):
+    assert list(client.get("/api/languages").json()["languages"]) == ["fr"]
+    reply = client.put("/api/series", json={"series": "A", "language": "es"})
+    assert reply.status_code == 422 and reply.json()["detail"] == "Only French is supported for now."
+    assert client.put("/api/settings", json={"library": str(tmp_path / "lib"), "out": str(tmp_path / "out2"), "language": "es", "pattern": "{series} {lang}"}).status_code == 422
+    assert not (tmp_path / "out2").exists() and client.put("/api/series", json={"series": "..", "language": "fr"}).status_code == 404
+
+
+def test_second_language_shares_the_reading(load, tmp_path, monkeypatch):
+    T = load(SCANTRADARR_NO_LOGIN="1").T
+    monkeypatch.setitem(T.LANGUAGES, "xx", {**T.LANGUAGES["fr"], "name": "Test"})
+    reads = []
+    monkeypatch.setattr(T, "already_in", lambda *_: False)
+    monkeypatch.setattr(T, "analyse", lambda pages, keys, *_: reads.append(1) or {n: [{"id": f"{keys[n]}-1", "text": "Hi", "box": [1, 1, 9, 9], "bubble": None, "lines": []}] for n in pages})
+    monkeypatch.setattr(T, "letter", lambda page, *_: (None, []))
+    monkeypatch.setattr(T, "claude", lambda system, prompt, *_, **__: {"blocks": [{"id": b["id"], "text": system.split("into ")[1][:6], "skip": False} for b in json.loads(prompt.split("Blocks:\n")[1])], "terms": [{"en": "Hi", "text": "Hi"}], "address": []})
+    path, run = tmp_path / "lib/A/A - Vol. 03.cbz", lambda lang, **k: T.translate_chapter(tmp_path / "lib/A/A - Vol. 03.cbz", tmp_path / f"{lang}.cbz", "m", lambda n: None, lang, series="A", **k)
+    run("fr"), run("xx"), run("xx", redo=True)
+    assert len(reads) == 1, "the pages are read once for all languages"
+    assert T.Chapter(path).translation("fr")["001-1"]["text"] == "French" and len(T.Chapter(path).translation("xx")) == 2
+
+
+# ------------------------------------------------------------- folder names
+
+def save_pattern(c, pattern):
+    body = {k: c.get("/api/settings").json()[k] for k in ("library", "out", "language")}
+    return c.put("/api/settings", json={**body, "pattern": pattern})
+
+
+def files(root):
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+
+
+def test_changing_folder_names_renames_what_is_there(client, done, tmp_path):
+    out = tmp_path / "out"
+    (out / "A FR/cover.jpg").write_text("x")
+    (out / "Something else").mkdir()
+    for pattern, folder in (("{lang}/{series}", "FR/A"), ("[{lang}] {series}", "[FR] A"), ("{series} {lang}", "A FR")):
+        assert save_pattern(client, pattern).status_code == 200
+        assert files(out) == [f"{folder}/A - Ch. 0001.cbz", f"{folder}/cover.jpg"]
+        assert sorted(p.name for p in out.iterdir()) == sorted([folder.split("/")[0], "Something else"]), "no empty folders left"
+        assert client.get("/api/library").json()[0]["files"][1]["translated"]
+        assert client.get("/api/page", params={"path": done, "name": "001.jpg", "side": "translated"}).status_code == 200
+
+
+def test_bad_folder_names_change_nothing(client, done, tmp_path):
+    (tmp_path / "out/FR/A").mkdir(parents=True)
+    before = files(tmp_path / "out")
+    assert save_pattern(client, "{lang}/{series}").status_code == 409, "never overwrites another folder"
+    for pattern in ("{series}", "{lang}", "", "../{series} {lang}", "/{series} {lang}", "{series}//{lang}", "{series} {lang}/", ".{series} {lang}", "{series}: {lang}", "{series} {lang}/x"):
+        assert save_pattern(client, pattern).status_code == 422, pattern
+    assert files(tmp_path / "out") == before and client.get("/api/settings").json()["pattern"] == "{series} {lang}"
+
+
+def test_languages_have_their_own_folder(load, tmp_path, monkeypatch):
+    web = load(SCANTRADARR_NO_LOGIN="1")
+    monkeypatch.setitem(web.T.LANGUAGES, "xx", {**web.T.LANGUAGES["fr"], "name": "Test"})
+    rel = "A/A - Vol. 03.cbz"
+    with TestClient(web.app) as c:
+        for lang in ("fr", "xx"):
+            c.put("/api/series", json={"series": "A", "language": lang})
+            assert not c.get("/api/library").json()[0]["files"][0]["translated"]
+            c.post("/api/queue", json={"paths": [rel]})
+            until(lambda: state(c, rel) == "done")
+            assert c.get("/api/library").json()[0]["files"][0]["translated"]
+        assert files(tmp_path / "out") == ["A FR/A - Vol. 03.cbz", "A XX/A - Vol. 03.cbz"]
+        assert save_pattern(c, "{lang}/{series}").status_code == 200
+        assert files(tmp_path / "out") == ["FR/A/A - Vol. 03.cbz", "XX/A/A - Vol. 03.cbz"], "every language is renamed"

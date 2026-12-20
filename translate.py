@@ -1,0 +1,1165 @@
+#!/usr/bin/env python3
+"""Translate the English text of a manga chapter (CBZ) into another language.
+
+Everything runs locally (Mac, or the container with an NVIDIA card) except two `claude -p` calls per chapter (they use
+the Claude plan that Claude Code is signed in with): one to read the stylised
+lettering the text reader can't, one to translate.
+
+  detect   text and bubbles      models/detector.onnx
+  read     English text          Apple Vision or RapidOCR, then claude -p on crops
+                                 of whatever it could not read
+  translate                      claude -p  (text only)
+  erase    flat fill in bubbles; over artwork, models/textmask.onnx finds the
+           letters and models/lama.onnx repaints what was behind them
+  letter   translated text fitted to the bubble's real shape
+
+Usage: .venv/bin/python translate.py chapter.cbz [more.cbz ...] [-o folder] [--lang fr] [--model sonnet]
+Detection and translation are cached in work/<chapter>/; edit
+translation.<language>.json there and run again to fix a line without calling Claude.
+
+glossary/<language>/<series>.json keeps names, skills and forms of address the same in every chapter.
+Each chapter adds what it introduces and never changes an existing entry, so your
+edits win. They apply to chapters translated afterwards (or again, with --redo).
+"""
+
+import argparse
+import contextlib
+import copy
+import fcntl
+import functools
+import glob
+import hashlib
+import html
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import zipfile
+from pathlib import Path
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+import pyphen
+from PIL import Image, ImageDraw, ImageFont
+
+from languages import ENGLISH, LANGUAGES
+
+try:  # macOS reads text with Apple Vision, anything else with RapidOCR
+    import Vision
+    from Foundation import NSData
+except ImportError:
+    Vision = None
+
+HERE = Path(__file__).resolve().parent
+DATA = Path(os.environ.get("SCANTRADARR_DATA", HERE))  # work/ and glossary/ live here
+FONT = HERE / "fonts" / "ComicNeue-Bold.ttf"
+LOUD = HERE / "fonts" / "Bangers-Regular.ttf"  # shouts and skill names
+IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".avif"}
+NBSP = "\u00a0"
+PLAN_LIMIT = 75  # exit code: the Claude plan is used up for now, run again later
+
+
+class Stop(Exception):
+    """Something the user has to know about; the message is shown as is."""
+
+
+class PlanLimit(Stop):
+    pass
+
+
+def save_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".part")
+    partial.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n")
+    partial.replace(path)
+
+
+def load_json(path, default):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
+    except json.JSONDecodeError as exc:
+        raise Stop(f"{path} is not valid JSON (line {exc.lineno}: {exc.msg}). Fix it and run again.")
+
+
+# ------------------------------------------------------------------- detect
+
+def session(name):
+    options = ort.SessionOptions()
+    options.log_severity_level = 3
+    options.intra_op_num_threads = 4
+    providers = ["CPUExecutionProvider"]
+    if has_cuda():
+        providers.insert(0, ("CUDAExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"}))
+    net = ort.InferenceSession(str(HERE / "models" / name), options, providers=providers)
+    print(f"  {name}: {'graphics card' if net.get_providers()[0].startswith('CUDA') else 'CPU'}", flush=True)
+    return net
+
+
+@functools.cache
+def has_cuda():
+    if os.environ.get("SCANTRADARR_CPU") or "CUDAExecutionProvider" not in ort.get_available_providers():
+        return False
+    ort.preload_dlls()  # the CUDA libraries come from pip packages
+    return True
+
+
+def iou_min(a, b):
+    """Overlap area relative to the smaller box."""
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    if w <= 0 or h <= 0:
+        return 0.0
+    return w * h / min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+
+
+def detect(net, page, threshold=0.35):
+    h, w = page.shape[:2]
+    small = np.asarray(Image.fromarray(page).resize((640, 640)), dtype=np.float32) / 255
+    labels, boxes, scores = net.run(None, {
+        "images": small.transpose(2, 0, 1)[None],
+        "orig_target_sizes": np.array([[w, h]], dtype=np.int64),
+    })[:3]
+    bubbles, texts = [], []
+    for label, box, score in sorted(zip(labels[0], boxes[0], scores[0]), key=lambda r: -r[2]):
+        if score < threshold:
+            continue
+        x1, y1, x2, y2 = (int(v) for v in box)
+        box = [max(0, x1), max(0, y1), min(w, x2), min(h, y2)]
+        if box[2] - box[0] < 8 or box[3] - box[1] < 8:
+            continue
+        group, limit = (bubbles, 0.7) if int(label) == 0 else (texts, 0.45)
+        twin = next((other for other in group if iou_min(box, other) >= limit), None)
+        if twin is None:
+            group.append(box)
+        elif group is texts:  # two boxes over the same lines: keep one covering both
+            twin[:] = [min(twin[0], box[0]), min(twin[1], box[1]), max(twin[2], box[2]), max(twin[3], box[3])]
+    return bubbles, texts
+
+
+# --------------------------------------------------------------------- read
+
+def ocr(page, box):
+    """English lines in a box: (text, mean confidence, line boxes on the page)."""
+    pad = 10
+    h, w = page.shape[:2]
+    x1, y1 = max(0, box[0] - pad), max(0, box[1] - pad)
+    x2, y2 = min(w, box[2] + pad), min(h, box[3] + pad)
+    found = (read_vision if Vision else read_rapid)(page[y1:y2, x1:x2])
+    lines = [(text, sure, [int(x1 + a), int(y1 + b), int(x1 + c), int(y1 + d)]) for text, sure, (a, b, c, d) in found]
+    text = " ".join(l[0] for l in lines).strip()
+    confidence = float(np.mean([l[1] for l in lines])) if lines else 0.0
+    return text, confidence, [l[2] for l in lines]
+
+
+def read_vision(crop):
+    ch, cw = crop.shape[:2]
+    crop = cv2.resize(crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    png = cv2.imencode(".png", cv2.cvtColor(crop, cv2.COLOR_RGB2BGR))[1].tobytes()
+    request = Vision.VNRecognizeTextRequest.alloc().init()
+    request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+    request.setRecognitionLanguages_(["en-US"])
+    request.setUsesLanguageCorrection_(True)
+    handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(
+        NSData.dataWithBytes_length_(png, len(png)), None)
+    ok, error = handler.performRequests_error_([request], None)
+    if not ok:
+        raise RuntimeError(f"Vision failed: {error}")
+    lines = []
+    for result in request.results() or []:
+        best = result.topCandidates_(1)[0]
+        r = result.boundingBox()
+        lines.append((best.string(), float(best.confidence()), [
+            r.origin.x * cw, (1 - r.origin.y - r.size.height) * ch,
+            (r.origin.x + r.size.width) * cw, (1 - r.origin.y) * ch]))
+    return sorted(lines, key=lambda l: (l[2][1] + l[2][3]) / 2)
+
+
+@functools.cache
+def rapid():
+    from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
+    return RapidOCR(params={
+        "Rec.lang_type": LangRec.EN, "Rec.model_type": ModelType.MOBILE, "Rec.ocr_version": OCRVersion.PPOCRV5,
+        "EngineConfig.onnxruntime.use_cuda": has_cuda(), "Global.log_level": "error"})
+
+
+def read_rapid(crop):
+    """RapidOCR often boxes single words: put them back into lines, left to right."""
+    scale = 2
+    crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    result = rapid()(cv2.cvtColor(crop, cv2.COLOR_RGB2BGR), use_cls=False)
+    if not result.txts:
+        return []
+    words = [(text.strip(), float(sure), [*(box.min(axis=0) / scale), *(box.max(axis=0) / scale)])
+             for text, sure, box in zip(result.txts, result.scores, result.boxes) if text.strip()]
+    rows = []
+    for word in sorted(words, key=lambda l: (l[2][1] + l[2][3]) / 2):
+        top, bottom = word[2][1], word[2][3]
+        for row in rows:
+            y1, y2 = np.mean([l[2][1] for l in row]), np.mean([l[2][3] for l in row])
+            if min(bottom, y2) - max(top, y1) > 0.5 * min(bottom - top, y2 - y1):
+                row.append(word)
+                break
+        else:
+            rows.append([word])
+    lines = []
+    for row in sorted(rows, key=lambda r: np.mean([(l[2][1] + l[2][3]) / 2 for l in r])):
+        row.sort(key=lambda l: l[2][0])
+        line = [row[0]]
+        for word in row[1:] + [None]:
+            if word and word[2][0] - line[-1][2][2] < 1.5 * (word[2][3] - word[2][1]):
+                line.append(word)
+                continue
+            boxes = np.array([l[2] for l in line])
+            lines.append((" ".join(l[0] for l in line), float(np.mean([l[1] for l in line])),
+                          [*boxes[:, :2].min(axis=0), *boxes[:, 2:].max(axis=0)]))
+            line = [word]
+    return lines
+
+
+def reading_order(blocks):
+    """Right to left within a row, rows top to bottom."""
+    rows = []
+    for block in sorted(blocks, key=lambda b: b["box"][1]):
+        y1, y2 = block["box"][1], block["box"][3]
+        for row in rows:
+            if min(y2, row["y2"]) - max(y1, row["y1"]) > 0.5 * min(y2 - y1, row["y2"] - row["y1"]):
+                row["blocks"].append(block)
+                break
+        else:
+            rows.append({"y1": y1, "y2": y2, "blocks": [block]})
+    return [b for row in rows for b in sorted(row["blocks"], key=lambda b: -b["box"][2])]
+
+
+def unsure(block):
+    """Vision is often confidently wrong about short shouts in display fonts."""
+    return block["confidence"] < 0.9 or len(re.findall(r"[A-Za-z]", block["text"])) <= 12
+
+
+def analyse(pages, keys, net, model, tick=lambda: None):
+    """Text blocks of some pages. keys gives the prefix of each page's block ids."""
+    out = {}
+    for name, page in pages.items():
+        bubbles, texts = detect(net, page)
+        blocks = []
+        for box in texts:
+            text, confidence, lines = ocr(page, box)
+            owner = max(bubbles, key=lambda b: iou_min(box, b), default=None)
+            if owner is not None and iou_min(box, owner) < 0.6:
+                owner = None
+            blocks.append({"box": box, "bubble": owner, "text": text,
+                           "confidence": round(confidence, 2), "lines": lines})
+        out[name] = reading_order(blocks)
+        for i, block in enumerate(out[name], 1):
+            block["id"] = f"{keys[name]}-{i}"
+        tick()
+    reread(pages, out, model)
+    return {name: [b for b in blocks if len(re.findall(r"[A-Za-z]", b["text"])) >= 2]
+            for name, blocks in out.items()}
+
+
+def reread(pages, analysis, model, tile=360, columns=4, rows=4):
+    """Let Claude read the crops Vision was unsure about (sheets of numbered tiles)."""
+    todo = [(name, b) for name, blocks in analysis.items() for b in blocks if unsure(b)]
+    if not todo:
+        return
+    label = ImageFont.truetype(str(FONT), 30)
+    with tempfile.TemporaryDirectory() as folder:
+        per_sheet, sheets = columns * rows, []
+        for start in range(0, len(todo), per_sheet):
+            sheet = Image.new("RGB", (columns * tile, rows * tile), (90, 120, 200))
+            draw = ImageDraw.Draw(sheet)
+            for k, (name, block) in enumerate(todo[start:start + per_sheet]):
+                x1, y1, x2, y2 = block["box"]
+                h, w = pages[name].shape[:2]
+                crop = Image.fromarray(pages[name][max(0, y1 - 8):min(h, y2 + 8), max(0, x1 - 8):min(w, x2 + 8)])
+                scale = min((tile - 16) / crop.width, (tile - 56) / crop.height, 3)
+                crop = crop.resize((max(1, int(crop.width * scale)), max(1, int(crop.height * scale))))
+                x, y = k % columns * tile, k // columns * tile
+                draw.text((x + 8, y + 4), str(start + k + 1), font=label, fill="white")
+                sheet.paste(crop, (x + 8, y + 44))
+            sheets.append(f"sheet{len(sheets) + 1}.png")
+            sheet.save(Path(folder) / sheets[-1])
+        print(f"  asking Claude to read {len(todo)} unclear crop(s)", flush=True)
+        data = claude(READ_SYSTEM, f"Read these images, then transcribe tiles 1 to {len(todo)}: "
+                      + ", ".join(sheets), READ_SCHEMA, model, folder, tools="Read")
+    texts = {t["tile"]: t["text"].strip() for t in data["tiles"]}
+    for number, (_, block) in enumerate(todo, 1):
+        if number in texts:
+            block["text"], block["read_by"] = texts[number], "claude"
+
+
+# ---------------------------------------------------------------- translate
+
+READ_SYSTEM = """You transcribe lettering from manga pages.
+Each image is a sheet of numbered tiles; every tile is one crop. For each tile give the English
+text exactly as printed, joined on one line. Give an empty string when the tile has no English
+words: Japanese sound effects, only dots or punctuation, or artwork. Never translate Japanese.
+Ignore stray letters or words cut off at a tile's edge: they belong to a neighbouring bubble."""
+
+READ_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["tiles"],
+    "properties": {"tiles": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False, "required": ["tile", "text"],
+        "properties": {"tile": {"type": "integer"}, "text": {"type": "string"}},
+    }}},
+}
+
+SYSTEM = """You are a professional manga translator working from English into {prompt}.
+You receive the text blocks of one chapter in reading order, as read by OCR.
+- Fix obvious OCR mistakes from context before translating.
+- Write natural, spoken {name} that fits each character. Choose {informal}/{formal} from the relationships and stay consistent.
+- A sentence can run over several blocks: translate it so it still flows across the same blocks.
+- Be concise: {name} must fit in the same bubble, so stay close to the English length.
+- Keep character names. Translate skill, item and rank names consistently.
+- Keep the punctuation's tone. Use normal sentence case; the lettering adds capitals.
+- In status windows and stat lists, put each [entry] on its own line with \\n. Use no line breaks anywhere else.
+- Translate chapter titles, shouts and English sound effects too (a short {name} equivalent).
+- Set skip to true, with an empty text, for unreadable text, scanlation credits, translator notes, URLs, watermarks, the series title or logo, and anything that is not story text.
+- The glossary is binding: use its {name} for every term it lists (adapting only plural, gender and articles), its {informal}/{formal}, and its notes.
+Return every id exactly once.
+
+"""
+
+GLOSSARY_RULES = """Also return what this chapter adds to the glossary, leaving out anything already in it:
+- terms: proper names, places, groups, skills, spells, items, monsters, ranks, titles and recurring game vocabulary that could come back in later chapters. en is the corrected English in normal case, without brackets or quotes; text is exactly the {name} you used. Include names that stay the same. Leave out ordinary words, sentences, one-off sound effects and OCR debris.
+- address: who says {informal} or {formal} to whom, only when the text makes both the speaker and the listener certain."""
+
+LEARN_SYSTEM = """You build the glossary of a manga series translated from English into {prompt}.
+You receive one finished chapter as English/{name} pairs, in reading order. The English is raw OCR.
+"""
+
+
+def instructions(template, lang):
+    language = LANGUAGES[lang]
+    informal, formal = language["forms"]
+    return (template + GLOSSARY_RULES).format(
+        name=language["name"], prompt=language["prompt"], informal=informal, formal=formal)
+
+
+def schema(lang, blocks=True):
+    def record(**fields):
+        return {"type": "object", "additionalProperties": False, "required": list(fields), "properties": fields}
+
+    text = {"type": "string"}
+    fields = {"terms": {"type": "array", "items": record(en=text, text=text)},
+              "address": {"type": "array", "items": record(
+                  speaker=text, listener=text, form={"type": "string", "enum": list(LANGUAGES[lang]["forms"])})}}
+    if blocks:
+        fields["blocks"] = {"type": "array", "items": record(id=text, text=text, skip={"type": "boolean"})}
+    return record(**fields)
+
+
+def claude_problem(message):
+    if re.search(r"(usage|session|weekly|hour|your|rate) limit|limit (reached|will reset)|\blimit\b.*\bresets?\b", message, re.I):
+        return PlanLimit(message)
+    return Stop(f"Claude Code: {message}")
+
+
+def claude(system, prompt, schema, model, folder, tools=""):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE"))
+           or k == "CLAUDE_CODE_OAUTH_TOKEN"}  # how the container signs in
+    command = ["claude", "-p", "--model", model, "--system-prompt", system, "--tools", tools,
+               "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
+               "--output-format", "json", "--json-schema", json.dumps(schema)]
+    run = subprocess.run(command, input=prompt, capture_output=True, text=True,
+                         cwd=folder, env=env, timeout=900)
+    try:
+        reply = json.loads(run.stdout)
+    except json.JSONDecodeError:
+        raise claude_problem((run.stderr or run.stdout)[-800:].strip() or f"exit code {run.returncode}")
+    if run.returncode or reply.get("is_error"):
+        raise claude_problem(str(reply.get("result") or run.stderr[-800:]).strip())
+    return reply.get("structured_output") or json.loads(reply["result"])
+
+
+def translate(blocks, before, glossary, chapter, model):
+    """{id: {en, text, skip}} for some consecutive blocks; before is the lines just above them."""
+    todo = [{"id": b["id"], "en": b["text"]} for b in blocks]
+    context = ""
+    if before:
+        context = ("\n\nAlready translated, just before these blocks (context only, don't return them):\n"
+                   + json.dumps(before, ensure_ascii=False, indent=0))
+    with tempfile.TemporaryDirectory() as empty:
+        data = claude(instructions(SYSTEM, glossary.lang), glossary.prompt() + context + "\n\nBlocks:\n"
+                      + json.dumps(todo, ensure_ascii=False, indent=0), schema(glossary.lang), model, empty)
+    done = {b["id"]: {"text": b["text"].strip(), "skip": b["skip"]} for b in data["blocks"]}
+    missing = [b["id"] for b in todo if b["id"] not in done]
+    if missing:
+        print(f"  warning: no translation for {', '.join(missing)}; left in English")
+    glossary.add(data, chapter)
+    return {b["id"]: {"en": b["en"], **done.get(b["id"], {"text": "", "skip": True})} for b in todo}
+
+
+# ----------------------------------------------------------------- glossary
+
+def plain(text):
+    """For comparing: lower case, no accents, hyphens as spaces, single spaces."""
+    text = unicodedata.normalize("NFKD", text.lower().replace("’", "'").replace("œ", "oe"))
+    return re.sub(r"[\s-]+", " ", "".join(c for c in text if not unicodedata.combining(c))).strip()
+
+
+class Glossary:
+    """glossary/<language>/<series>.json: terms {English: translation}, address {"A -> B": "tu"}, notes [free text]."""
+
+    def __init__(self, series, lang):
+        self.lang = lang
+        self.path = DATA / "glossary" / lang / (re.sub(r'[\\/:*?"<>|]+', " -", series).strip()[:120] + ".json")
+        self.series = series
+        self.load()
+
+    def load(self):
+        self.data = {"series": self.series, "notes": [], "address": {}, "terms": {}, "chapters": []}
+        self.data.update(load_json(self.path, {}))
+
+    @contextlib.contextmanager
+    def editing(self):
+        """Reload, change, save, with other processes kept out."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path.with_suffix(".lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.load()
+            yield self.data
+            self.data["terms"] = dict(sorted(self.data["terms"].items(), key=lambda t: plain(t[0])))
+            save_json(self.path, self.data)
+
+    def prompt(self):
+        shown = {k: self.data[k] for k in ("series", "notes", "address", "terms")}
+        return "Glossary:\n" + json.dumps(shown, ensure_ascii=False, indent=0)
+
+    def add(self, found, chapter):
+        with self.editing() as data:
+            terms, address = data["terms"], data["address"]
+            known, before = {plain(t) for t in terms}, (len(terms), len(address))
+            for term in found["terms"]:
+                en, text = term["en"].strip(), term["text"].strip()
+                if en and text and plain(en) not in known:
+                    terms[en] = text
+                    known.add(plain(en))
+            pairs = {plain(p) for p in address}
+            for a in found["address"]:
+                pair = f'{a["speaker"].strip()} -> {a["listener"].strip()}'
+                if plain(pair) not in pairs:
+                    address[pair] = a["form"]
+                    pairs.add(plain(pair))
+            if chapter not in data["chapters"]:
+                data["chapters"].append(chapter)
+            print(f"  glossary: {len(terms) - before[0]} new term(s), {len(address) - before[1]} new form(s) of address, "
+                  f"{len(terms)} terms in {self.path.name}")
+
+    def learn(self, translation, chapter, model):
+        """Take terms from a chapter translated (and maybe corrected by hand) earlier."""
+        pairs = [{"en": t["en"], "text": t["text"]} for t in translation.values() if not t["skip"] and t["text"]]
+        with tempfile.TemporaryDirectory() as empty:
+            self.add(claude(instructions(LEARN_SYSTEM, self.lang), self.prompt() + "\n\nChapter:\n"
+                            + json.dumps(pairs, ensure_ascii=False, indent=0), schema(self.lang, blocks=False), model, empty), chapter)
+
+    def check(self, translation):
+        """Lines whose English has a glossary term but whose translation doesn't: [(id, en, term, line)]."""
+        # Longest first, so "King of Heroes" doesn't also count as "Heroes".
+        terms = sorted(((plain(en), plain(text), en, text) for en, text in self.data["terms"].items()),
+                       key=lambda t: -len(t[0]))
+        odd = []
+        for key, line in translation.items():
+            if line["skip"]:
+                continue
+            english, translated = plain(line["en"]), plain(line["text"])
+            for en_key, text_key, en, text in terms:
+                pattern = r"(?<!\w)" + re.escape(en_key) + r"(?:s|es)?(?!\w)"
+                if not re.search(pattern, english):
+                    continue
+                english = re.sub(pattern, " | ", english)
+                # every word of the term, allowing for plural, gender and case endings
+                stems = [w[:max(3, len(w) - 2)] for w in re.findall(r"\w+", text_key) if len(w) > 2 or w.isdigit()]
+                if not all(stem in translated for stem in stems or [text_key]):
+                    odd.append((key, en, text, line["text"]))
+        return odd
+
+
+def series_name(info, cbz):
+    """From ComicInfo.xml (its text, or None), else from the file name."""
+    found = re.search(r"<Series>(.*?)</Series>", info or "", re.S)
+    if found and found[1].strip():
+        return html.unescape(found[1].strip())
+    return re.sub(r"\s*-?\s*\b(?:ch|chapter|vol)\b\.?\s*[\d.]+.*$", "", cbz.stem, flags=re.I).strip() or cbz.stem
+
+
+# -------------------------------------------------------------------- erase
+
+def background(page, box, lines):
+    """(colour, is_flat) of what lies behind the text."""
+    x1, y1, x2, y2 = box
+    area = page[y1:y2, x1:x2].reshape(-1, 3)
+    gray = area.mean(axis=1)
+    levels = np.bincount((gray // 16).astype(int), minlength=16)
+    peak = int(levels.argmax())
+    near = np.abs(gray - (peak * 16 + 8)) < 24
+    colour = np.median(area[near], axis=0)
+    # On a flat background nearly everything is background or solid ink.
+    ink = 255 if colour.mean() < 128 else 0
+    solid = near | (np.abs(gray - ink) < 70)
+    return colour, bool(near.mean() > 0.5 and solid.mean() > 0.88)
+
+
+def text_mask(page, block, colour):
+    """Pixels of the lettering: whatever differs from the background near the lines."""
+    boxes = np.array(block["lines"] + [block["box"]])
+    x, y = np.maximum(boxes[:, :2].min(axis=0) - 24, 0)
+    x2, y2 = boxes[:, 2:].max(axis=0) + 24
+    near = {"lines": [[l[0] - x, l[1] - y, l[2] - x, l[3] - y] for l in block["lines"]],
+            "box": [block["box"][0] - x, block["box"][1] - y, block["box"][2] - x, block["box"][3] - y],
+            "bubble": block["bubble"], "flat": block["flat"]}
+    mask = np.zeros(page.shape[:2], np.uint8)
+    mask[y:y2, x:x2] = text_mask_near(page[y:y2, x:x2], near, colour)
+    return mask
+
+
+def text_mask_near(page, block, colour):
+    h, w = page.shape[:2]
+    zone = np.zeros((h, w), np.uint8)
+    for x1, y1, x2, y2 in block["lines"] + [block["box"]]:
+        zone[max(0, y1 - 4):y2 + 4, max(0, x1 - 4):x2 + 4] = 255
+    differs = (np.abs(page.astype(int) - colour).max(axis=2) > 28).astype(np.uint8) * 255
+    if block["bubble"] and block["flat"]:
+        # A bubble's outline (or art) runs on past the text area; letters don't.
+        x1, y1, x2, y2 = cv2.boundingRect(zone)[0:2] + tuple(np.add(cv2.boundingRect(zone)[:2], cv2.boundingRect(zone)[2:]))
+        x1, y1, x2, y2 = max(0, x1 - 6), max(0, y1 - 6), min(w, x2 + 6), min(h, y2 + 6)
+        ink = (np.abs(page[y1:y2, x1:x2].astype(int) - colour).max(axis=2) > 90).astype(np.uint8)
+        _, labels = cv2.connectedComponents(ink)
+        edge = np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))
+        outline = np.isin(labels, edge[edge > 0]).astype(np.uint8)
+        keep = np.zeros((h, w), np.uint8)
+        keep[y1:y2, x1:x2] = cv2.dilate(outline, np.ones((5, 5), np.uint8))
+        letters = cv2.dilate(cv2.bitwise_and(differs, zone) * (1 - keep), np.ones((5, 5), np.uint8))
+        return letters * (1 - keep)
+    return cv2.dilate(cv2.bitwise_and(differs, zone), np.ones((5, 5), np.uint8)) & zone
+
+
+def text_probability(net, page):
+    """Per-pixel chance of being lettering (comic-text-detector, 1024 px)."""
+    h, w = page.shape[:2]
+    ratio = 1024 / max(h, w)
+    nh, nw = round(h * ratio), round(w * ratio)
+    small = np.zeros((1024, 1024, 3), np.float32)
+    small[:nh, :nw] = cv2.resize(page, (nw, nh), interpolation=cv2.INTER_AREA) / 255
+    seg = net.run(["seg"], {"images": small.transpose(2, 0, 1)[None]})[0][0, 0]
+    return cv2.resize(seg[:nh, :nw], (w, h))
+
+
+def is_star(part):
+    """Rating stars sit next to skill names; they are not letters."""
+    h, w = part.shape
+    if h < 24 or not 0.9 < w / h < 1.15:
+        return False
+    outline = max(cv2.findContours(part, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0], key=cv2.contourArea)
+    corners = cv2.approxPolyDP(outline, 0.035 * cv2.arcLength(outline, True), True)
+    return len(corners) == 10 and 0.4 < cv2.contourArea(outline) / cv2.contourArea(cv2.convexHull(outline)) < 0.6
+
+
+def letters_on_art(page, block, probability, colour, flat):
+    """Find the letters themselves: (mask with their outline, letters are light, box) or None if unsure."""
+    h, w = page.shape[:2]
+    boxes = np.array(block["lines"] + [block["box"]])
+    x1, y1 = np.maximum(boxes[:, :2].min(axis=0) - 10, 0)
+    x2, y2 = np.minimum(boxes[:, 2:].max(axis=0) + 10, (w, h))
+    gray = page[y1:y2, x1:x2].mean(axis=2)
+    seed = probability[y1:y2, x1:x2] > 0.3
+    if seed.sum() < 40:
+        return None
+
+    stars = []  # [x, y, w, h], black or white
+    for ink in (gray > 185, gray < 80):
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8))
+        for i in range(1, count):
+            x, y, bw, bh = stats[i, :4]
+            if 24 <= bh <= 120 and is_star((labels[y:y + bh, x:x + bw] == i).astype(np.uint8)):
+                stars.append([x, y, bw, bh])
+    stars = np.array(stars if len(stars) > 1 else []).reshape(-1, 4)
+    end_x, end_y = x2 - x1, y2 - y1  # a title stops where its stars begin
+    if len(stars):
+        if np.ptp(stars[:, 0]) > np.ptp(stars[:, 1]):
+            end_x = stars[:, 0].min()
+        else:
+            end_y = stars[:, 1].min()
+
+    def pick(light):
+        if flat:  # the background is known, so catch faint edges of small text too
+            ink = gray > colour.mean() + 50 if light else gray < colour.mean() - 50
+        else:
+            ink = gray > 185 if light else gray < 80
+        count, labels, stats, centres = cv2.connectedComponentsWithStats(ink.astype(np.uint8))
+        share = np.bincount(labels[seed], minlength=count) / np.maximum(stats[:, 4], 1)
+        edge = ((stats[:, 0] == 0) | (stats[:, 1] == 0) | (stats[:, 0] + stats[:, 2] >= x2 - x1)
+                | (stats[:, 1] + stats[:, 3] >= y2 - y1))
+        sizes = [i for i in range(1, count) if stats[i, 4] >= (2 if flat else 6)]
+        usable = [i for i in sizes if centres[i][0] < end_x and centres[i][1] < end_y]
+        chosen = {i for i in usable if share[i] > (0.6 if edge[i] else 0.3)}
+        if flat:  # small print: letters often touch, so trust the lines the reader found
+            read = np.zeros(ink.shape, bool)
+            for lx1, ly1, lx2, ly2 in np.array(block["lines"], int).reshape(-1, 4):
+                read[max(0, ly1 - y1 - 2):max(0, ly2 - y1 + 2), max(0, lx1 - x1 - 2):max(0, lx2 - x1 + 2)] = True
+            inside = np.bincount(labels[read], minlength=count) / np.maximum(stats[:, 4], 1)
+            chosen |= {i for i in usable if inside[i] > 0.8 and not edge[i]}
+        if not chosen:
+            return 0, None
+        tall = float(np.median([stats[i, 3] for i in chosen if stats[i, 3] >= 8] or [12]))
+        # Letters the model skipped: about the same size, beside or just below letters it found.
+        smallest = 0 if flat else 0.5
+        for _ in range(6):
+            near = cv2.dilate(np.isin(labels, list(chosen)).astype(np.uint8),
+                              np.ones((int(tall * (3 if flat else 0.5)) | 1, int(tall * 1.4) | 1), np.uint8))
+            more = {i for i in usable if i not in chosen and not edge[i] and smallest < stats[i, 3] / tall < 1.6
+                    and stats[i, 2] < 1.8 * tall and near[int(centres[i][1]), int(centres[i][0])]}
+            if not more:
+                break
+            chosen |= more
+        letters = np.isin(labels, list(chosen)).astype(np.uint8)
+        inner = np.isin(labels, [i for i in chosen if not edge[i]])
+        return int((inner & seed).sum()), (letters, tall)
+
+    options = {light: pick(light) for light in ([bool(colour.mean() < 128)] if flat else [True, False])}
+    light = max(options, key=lambda k: options[k][0])
+    if not options[light][1]:
+        return None
+    letters, tall = options[light][1]
+    reach = 2 * max(2 if flat else 3, round(tall * 0.14)) + 1
+    grown = cv2.dilate(letters, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (reach, reach)))
+    grown[end_y:], grown[:, end_x:] = 0, 0
+    seed[end_y:], seed[:, end_x:] = False, False
+    if not seed.any() or (grown[seed] > 0).mean() < (0.7 if flat else 0.4):
+        return None
+    mask = np.zeros((h, w), np.uint8)
+    mask[y1:y2, x1:x2] = grown * 255
+    heights = [l[3] - l[1] for l in block["lines"]]
+    if not flat and not len(stars) and len(heights) >= 4 and np.median(heights) < 40:
+        for lx1, ly1, lx2, ly2 in block["lines"]:  # small outlined print on a panel: clear whole lines
+            mask[max(0, ly1 - 3):ly2 + 3, max(0, lx1 - 5):lx2 + 5] = 255
+    box = block["box"]
+    if len(stars):  # keep the new text off the stars
+        bx, by, bw, bh = cv2.boundingRect(letters)
+        box = [int(x1 + bx), int(y1 + by), int(x1 + min(bx + bw, end_x - 4)), int(y1 + min(by + bh, end_y - 4))]
+    return mask, light, box
+
+
+def inpaint(net, page, mask):
+    """LaMa on a window around the mask."""
+    ys, xs = np.where(mask)
+    h, w = page.shape[:2]
+    x1, x2 = max(0, xs.min() - 96), min(w, xs.max() + 96)
+    y1, y2 = max(0, ys.min() - 96), min(h, ys.max() + 96)
+    crop, hole = page[y1:y2, x1:x2], mask[y1:y2, x1:x2]
+    ch, cw = hole.shape
+    pad = ((0, -ch % 8), (0, -cw % 8))
+    image = np.pad(crop, (*pad, (0, 0)), mode="symmetric").astype(np.float32) / 255
+    holes = (np.pad(hole, pad, mode="symmetric") > 0).astype(np.float32)
+    names = [i.name for i in net.get_inputs()]
+    result = net.run(None, {names[0]: image.transpose(2, 0, 1)[None], names[1]: holes[None, None]})[0][0]
+    result = np.clip(result.transpose(1, 2, 0)[:ch, :cw] * 255, 0, 255).astype(np.uint8)
+    page[y1:y2, x1:x2] = np.where(hole[..., None] > 0, result, crop)
+
+
+# ------------------------------------------------------------------- letter
+
+def free_space(page, block, colour, others):
+    """Where text may go: the bubble's own background, away from its outline."""
+    h, w = page.shape[:2]
+    x1, y1, x2, y2 = block["box"]
+    bx1, by1, bx2, by2 = block["bubble"] or (x1 - 6, y1 - 6, x2 + 6, y2 + 6)
+    bx1, by1 = max(0, min(bx1, x1)), max(0, min(by1, y1))
+    bx2, by2 = min(w, max(bx2, x2)), min(h, max(by2, y2))
+    allowed = np.zeros((h, w), np.uint8)
+    if block["bubble"] and block["flat"]:
+        near = (np.abs(page[by1:by2, bx1:bx2].astype(int) - colour).max(axis=2) < 40).astype(np.uint8)
+        near = cv2.morphologyEx(near, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        _, labels = cv2.connectedComponents(near)
+        inside = labels[max(0, y1 - by1):y2 - by1, max(0, x1 - bx1):x2 - bx1]
+        inside = inside[inside > 0]
+        if inside.size:
+            allowed[by1:by2, bx1:bx2] = labels == np.bincount(inside).argmax()
+        allowed[:2], allowed[-2:], allowed[:, :2], allowed[:, -2:] = 0, 0, 0, 0
+        allowed = cv2.erode(allowed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+    else:
+        allowed[by1:by2, bx1:bx2] = 1
+    for other in others:  # joined bubbles share one background
+        ox1, oy1, ox2, oy2 = other
+        allowed[max(0, oy1 - 4):oy2 + 4, max(0, ox1 - 4):ox2 + 4] = 0
+    allowed[y1:y2, x1:x2] = np.maximum(allowed[y1:y2, x1:x2], 1 if not block["bubble"] else 0)
+    return allowed
+
+
+def wrap(text, font, width):
+    """\x00 follows a real hyphen we may break at, \x01 is a break that needs a hyphen."""
+    if "\n" in text:
+        return [line for part in text.split("\n") for line in wrap(part, font, width)]
+    lines, line = [], ""
+    for word in re.split(r" |(?<=[\x00\x01])", text):
+        glue = "" if line.endswith(("\x00", "\x01")) else " "
+        trial = (line + glue + word).strip(" ")
+        if line and font.getlength(shown(trial)) > width:
+            lines.append(line)
+            line = word
+        else:
+            line = trial
+    return [shown(l) for l in lines + [line]]
+
+
+def shown(line):
+    line = line.replace("\x00", "")
+    return line.rstrip("\x01").replace("\x01", "") + ("-" if line.endswith("\x01") else "")
+
+
+@functools.cache
+def hyphenator(lang):
+    return pyphen.Pyphen(lang=LANGUAGES[lang]["hyphens"])
+
+
+def hyphenated(text, lang):
+    """The text with one long word split, once, for each sensible place to do it."""
+    words = sorted(re.finditer(r"(?<![\w-])[^\W\d_]{8,}(?![\w-])", text), key=lambda m: -len(m.group()))
+    for match in words[:2]:
+        for i in hyphenator(lang).positions(match.group().lower()):
+            if 3 <= i <= len(match.group()) - 3:
+                cut = match.start() + i
+                yield text[:cut] + "\x01" + text[cut:]
+
+
+def layout(text, block, allowed, largest, lang, smallest=13, face=FONT):
+    """Biggest lettering that fits; splits words only when that clearly helps."""
+    best = place(text, block, allowed, largest, smallest, face)
+    hyphens = re.sub(r"(?<=\w{3})-(?=\w)", "-\x00", text)
+    for options in ([hyphens] if hyphens != text else [], hyphenated(hyphens, lang)):
+        if best[-1] and best[0] >= (0.75 * largest if face == LOUD else min(30, 0.75 * largest)):
+            break
+        split = max((place(o, block, allowed, largest, smallest, face) for o in options),
+                    key=lambda r: (r[-1], r[0]), default=None)
+        if split and split[-1] and (not best[-1] or split[0] >= best[0] * 1.25):
+            best = split
+    return best
+
+
+def is_loud(text, lines, usual):
+    """Shouts and lone skill names get the heavy font."""
+    if text.count("[") > 1:
+        return False  # a status window
+    height = np.median([l[3] - l[1] for l in lines]) if lines else 0
+    return ("!!" in text or bool(re.fullmatch(r"[^\w\[]*(\[[^\]?]+\]?|[^\[\]?]+\])[^\w?]*", text))
+            or ("!" in text and height > 1.35 * usual))
+
+
+def place(text, block, allowed, largest, smallest, face):
+    words = [shown(word) for word in re.split(r"[ \n]|(?<=[\x00\x01])", text)]
+    x1, y1, x2, y2 = block["box"]
+    total = cv2.integral(allowed)
+    h, w = allowed.shape
+
+    def fits(a, b, c, d):
+        a, b, c, d = int(a), int(b), int(np.ceil(c)), int(np.ceil(d))
+        if a < 0 or b < 0 or c > w or d > h:
+            return False
+        inside = total[d, c] - total[b, c] - total[d, a] + total[b, a]
+        return inside >= 0.995 * (c - a) * (d - b)
+
+    # Try the original spot first, then nudge towards wherever there is room.
+    reach_x, reach_y = max(12, (x2 - x1) * 0.25), max(12, (y2 - y1) * 0.25)
+    centres = sorted(((x1 + x2) / 2 + i * reach_x / 3, (y1 + y2) / 2 + j * reach_y / 3)
+                     for i in range(-3, 4) for j in range(-3, 4))
+    centres.sort(key=lambda c: abs(c[0] - (x1 + x2) / 2) + abs(c[1] - (y1 + y2) / 2))
+    span = max(x2 - x1, (block["bubble"] or block["box"])[2] - (block["bubble"] or block["box"])[0])
+    for size in range(largest, smallest - 1, -1):
+        font = ImageFont.truetype(str(face), size)
+        step = size * 1.08
+        longest = max(font.getlength(word) for word in words)
+        tried = set()
+        for width in np.linspace(longest, max(longest, span), 14):
+            lines = wrap(text, font, width + 0.5)
+            if tuple(lines) in tried:
+                continue
+            tried.add(tuple(lines))
+            widths = [font.getlength(line) for line in lines]
+            for cx, cy in centres:
+                top = cy - step * len(lines) / 2
+                if all(fits(cx - lw / 2, top + i * step, cx + lw / 2, top + (i + 1) * step)
+                       for i, lw in enumerate(widths)):
+                    return size, lines, cx, top, step, True
+    # Nothing fits: smallest size over the original text area.
+    font = ImageFont.truetype(str(face), smallest)
+    lines = wrap(text, font, max(x2 - x1, max(font.getlength(word) for word in words)) + 0.5)
+    step = smallest * 1.08
+    return smallest, lines, (x1 + x2) / 2, (y1 + y2) / 2 - step * len(lines) / 2, step, False
+
+
+def typography(text, lang):
+    """Capitals, and spacing that never splits a line badly."""
+    text = re.sub(r"[ \u202f\u00a0]+", " ", text).replace("...", "…").strip().upper()
+    text = re.sub(r"(?<=\d) (?=\d{3}\b)", NBSP, text)             # 1 000
+    text = re.sub(r"(?<=\d) (?=%)", NBSP, text)
+    text = re.sub(r"… ?(?=[!?])", "…", text)
+    if lang == "fr":
+        text = re.sub(r"(?<=\d)E\b", "e", text)                   # 5e étage
+        text = re.sub(r"(?<=[^\s!?…«(\[]) ?([!?]+|[:;»])", NBSP + r"\1", text)
+        text = text.replace("« ", "«" + NBSP)
+    return re.sub(r"(^|\n)… ", r"\1…", text)
+
+
+def letter(page, blocks, translation, model, lang):
+    """Erase and redraw one page. Returns (image, ids that did not fit)."""
+    blocks = copy.deepcopy(blocks)
+    todo = [b for b in blocks if not translation.get(b["id"], {"skip": True})["skip"]
+            and translation[b["id"]]["text"]]
+    if not todo:
+        return None, []
+    page = page.copy()
+    original, art, probability = page.copy(), np.zeros(page.shape[:2], np.uint8), None
+    for block in todo:
+        colour, flat = background(original, block["box"], block["lines"])
+        block["colour"], block["flat"] = colour, flat
+        mask = None
+        if not (block["bubble"] and flat):
+            if probability is None:
+                probability = text_probability(model("textmask.onnx"), original)
+            found = flat and letters_on_art(original, block, probability, colour, True)
+            found = found or letters_on_art(original, block, probability, colour, False)
+            if found:
+                mask, light, block["box"] = found
+                around = (cv2.dilate(mask, np.ones((9, 9), np.uint8)) > 0) & (mask == 0)
+                plain_colour = np.median(original[around], axis=0)
+                flat = bool((np.abs(original[around] - plain_colour).max(axis=1) < 30).mean() > 0.97)
+                block["flat"] = flat
+                block["colour"] = colour = plain_colour if flat else np.full(3, 0.0 if light else 255.0)
+        if mask is None:
+            mask = text_mask(original, block, colour)
+        if flat:
+            page[mask > 0] = colour.astype(np.uint8)
+        else:
+            art |= mask
+    if art.any():
+        count, _, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(art, np.ones((41, 41), np.uint8)))
+        for x, y, w, h, _ in stats[1:count]:
+            part = np.zeros_like(art)
+            part[y:y + h, x:x + w] = art[y:y + h, x:x + w]
+            if part.any():
+                inpaint(model("lama.onnx"), page, part)
+    image = Image.fromarray(page)
+    draw, tight = ImageDraw.Draw(image), []
+    usual = np.median([l[3] - l[1] for b in todo for l in b["lines"]] or [24])
+    for block in todo:
+        others = [b["box"] for b in blocks if b is not block]
+        allowed = free_space(page, block, block["colour"], others)
+        heights = [l[3] - l[1] for l in block["lines"]] or [24]
+        largest = int(np.clip(np.median(heights) * 1.15, 18, 60))
+        face = LOUD if is_loud(block["text"], block["lines"], usual) else FONT
+        text = typography(translation[block["id"]]["text"], lang)
+        size, lines, cx, top, step, ok = layout(text, block, allowed, largest, lang, face=face)
+        if face == LOUD and size < 24:  # too dense to read that small
+            face = FONT
+            size, lines, cx, top, step, ok = layout(text, block, allowed, largest, lang)
+        if not ok:
+            tight.append(block["id"])
+        font = ImageFont.truetype(str(face), size)
+        dark = block["colour"].mean() < 128
+        fill, edge = ("white", "black") if dark else ("black", "white")
+        stroke = 0 if block["flat"] and ok else max(2, size // 9)
+        for i, line in enumerate(lines):
+            draw.text((cx, top + (i + 0.5) * step), line, font=font, fill=fill, anchor="mm",
+                      stroke_width=stroke, stroke_fill=edge)
+    return image, tight
+
+
+# --------------------------------------------------------------------- main
+
+class Chapter:
+    """A CBZ (chapter or whole volume), read one page at a time."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        try:
+            self.zip = zipfile.ZipFile(self.path)
+        except zipfile.BadZipFile:
+            raise Stop(f"{self.path.name} is not a valid CBZ file.")
+        self.files = [i.filename for i in self.zip.infolist() if not i.is_dir()]
+        self.names = sorted(n for n in self.files if Path(n).suffix.lower() in IMAGES)
+        if not self.names:
+            raise Stop(f"{self.path.name} has no JPG, PNG, WebP or AVIF pages.")
+        stems = [Path(n).stem for n in self.names]
+        unique = len(set(stems)) == len(stems)
+        self.keys = {n: stem if unique else str(Path(n).with_suffix("")) for n, stem in zip(self.names, stems)}
+        info = next((n for n in self.files if Path(n).name.lower() == "comicinfo.xml"), None)
+        self.info = self.zip.read(info).decode("utf-8", "replace") if info else None
+        self.series = series_name(self.info, self.path)
+        self.work = DATA / "work" / self.path.stem
+
+    def page(self, name):
+        return np.array(Image.open(io.BytesIO(self.zip.read(name))).convert("RGB"))
+
+    def print_of(self, name):
+        return hashlib.sha1(self.zip.read(name)).hexdigest()
+
+    @property
+    def analysis(self):
+        return load_json(self.work / "analysis.json", {})
+
+    def translation(self, lang):
+        return load_json(self.translation_path(lang), {})
+
+    def translation_path(self, lang):
+        return self.work / f"translation.{lang}.json"
+
+
+def progress(stage, done, total):
+    """One line the web app reads; people get the plain messages."""
+    if os.environ.get("SCANTRADARR_PROGRESS"):
+        print("@@" + json.dumps({"stage": stage, "done": done, "total": total}), flush=True)
+
+
+def reuse(chapter, analysis, translation, lang):
+    """Take pages already read, and maybe translated, in another file: a downloader may merge chapters into
+    volumes. Returns how many pages needed nothing more."""
+    index, found = load_json(DATA / "pages.json", {}), 0
+    cache = {}
+    for name in chapter.names:
+        if name in analysis:
+            continue
+        stem, old_name = index.get(chapter.print_of(name), (None, None))
+        if stem is None or stem == chapter.path.stem:
+            continue
+        if stem not in cache:
+            work = DATA / "work" / stem
+            cache[stem] = load_json(work / "analysis.json", {}), load_json(work / f"translation.{lang}.json", {})
+        blocks, lines = cache[stem][0].get(old_name), cache[stem][1]
+        if blocks is None:
+            continue
+        ids = {b["id"]: f"{chapter.keys[name]}-{i}" for i, b in enumerate(blocks, 1)}
+        analysis[name] = [{**b, "id": ids[b["id"]]} for b in blocks]
+        if all(old in lines for old in ids):
+            translation.update({new: lines[old] for old, new in ids.items()})
+            found += 1
+    return found
+
+
+def remember(chapter):
+    """Index the finished pages by content, for reuse()."""
+    path = DATA / "pages.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    prints = {chapter.print_of(name): [chapter.path.stem, name] for name in chapter.names}
+    with open(path.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        save_json(path, {**load_json(path, {}), **prints})
+
+
+def parts(pages, size=200):
+    """Split [(page, blocks)] into runs of about `size` blocks, never inside a page."""
+    total = sum(len(b) for _, b in pages)
+    target = total / max(1, round(total / size))
+    out, count = [[]], 0
+    for page in pages:
+        if count >= target:
+            out.append([])
+            count = 0
+        out[-1].append(page)
+        count += len(page[1])
+    return [part for part in out if sum(len(b) for _, b in part)]
+
+
+def words(text):
+    return re.findall(r"[a-z]+", unicodedata.normalize("NFD", text.lower()).encode("ascii", "ignore").decode())
+
+
+def already_in(chapter, names, net, lang, analysis=()):
+    """Look at pages spread over the file, without Claude, and count common words."""
+    own = LANGUAGES[lang]["words"]
+    picks = [names[int(len(names) * (i * 0.618034 % 1))] for i in range(1, 2 * len(names))]
+    target = english = seen = 0
+    for name in list(dict.fromkeys(picks))[:24]:
+        if name in analysis:
+            texts = [b["text"] for b in analysis[name]]
+        else:
+            page = chapter.page(name)
+            texts = [ocr(page, box)[0] for box in detect(net("detector.onnx"), page)[1]]
+        found = [w for text in texts for w in words(text)]
+        target += sum(w in own for w in found)
+        english += sum(w in ENGLISH for w in found)
+        seen += 1
+        if seen >= 8 and target + english >= 60:
+            break
+    print(f"  language check on {seen} page(s): {target} {LANGUAGES[lang]['name']} words, {english} English words", flush=True)
+    return target + english >= 15 and target >= 0.85 * (target + english)
+
+
+def link(source, output):
+    """Second name for the same file: takes no extra space."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    partial = output.with_name(output.name + ".part")
+    partial.unlink(missing_ok=True)
+    try:
+        os.link(source, partial)
+        partial.replace(output)
+    except OSError as error:
+        raise Stop(f"Already in the right language, but it could not be hardlinked ({error.strerror}). "
+                   "The library and the translated folder must be on the same disk, under one mounted folder.")
+    finally:
+        partial.unlink(missing_ok=True)  # still there if output was this link already
+
+
+def translate_chapter(path, output, model, net, lang, redo=False, series=None):
+    """Read, translate and letter one file. Every step is saved, so it can stop and go on later."""
+    started = time.monotonic()
+    chapter = Chapter(path)
+    if output.resolve() == chapter.path.resolve():
+        raise Stop("The output would overwrite the original.")
+    glossary, name_of = Glossary(series or chapter.series, lang), LANGUAGES[lang]["name"]
+    analysis, translation = chapter.analysis, chapter.translation(lang)
+    if redo:
+        translation = {}
+        others = set(chapter.work.glob("translation.*.json")) - {chapter.translation_path(lang)}
+        if not others:  # the reading is shared: their lines point into it
+            analysis = {}
+    total = len(chapter.names)
+
+    def save():
+        save_json(chapter.work / "analysis.json", {n: analysis[n] for n in chapter.names if n in analysis})
+        save_json(chapter.translation_path(lang), translation)
+
+    if not redo:
+        found = reuse(chapter, analysis, translation, lang)
+        if found:
+            print(f"  {found} page(s) already translated in another file")
+        todo = [n for n in chapter.names
+                if n not in analysis or any(b["id"] not in translation for b in analysis[n])]
+        if 2 * len(todo) > total and already_in(chapter, todo, net, lang, analysis):
+            link(chapter.path, output)
+            if os.environ.get("SCANTRADARR_PROGRESS"):
+                print('@@{"linked": true}')
+            print(f"Already in {name_of}: linked, not translated -> {output}", flush=True)
+            return
+
+    unread = [n for n in chapter.names if n not in analysis]
+    print(f"1/3 Reading: {len(unread)} of {total} pages to do", flush=True)
+    for start in range(0, len(unread), 30):
+        names = unread[start:start + 30]
+        done = iter(range(total - len(unread) + start + 1, total + 1))
+        analysis |= analyse({n: chapter.page(n) for n in names}, chapter.keys, net("detector.onnx"), model,
+                            lambda: progress("read", next(done), total))
+        save()
+
+    waiting = [(n, analysis[n]) for n in chapter.names if any(b["id"] not in translation for b in analysis[n])]
+    runs = parts(waiting)
+    print(f"2/3 Translating into {name_of} with Claude Code ({model}): {sum(len(b) for _, b in waiting)} blocks", flush=True)
+    for i, run in enumerate(runs):
+        progress("translate", i, len(runs))
+        ids = [b["id"] for n in chapter.names[:chapter.names.index(run[0][0])] for b in analysis[n]]
+        before = [{"en": translation[k]["en"], "text": translation[k]["text"]}
+                  for k in ids if k in translation and not translation[k]["skip"]][-12:]
+        translation |= translate([b for _, blocks in run for b in blocks], before, glossary, chapter.path.stem, model)
+        save()
+        progress("translate", i + 1, len(runs))
+    if translation and not glossary.data["terms"]:
+        print("  learning names and terms from this chapter")
+        glossary.learn(translation, chapter.path.stem, model)
+    remember(chapter)
+    for key, en, text, line in glossary.check(translation):
+        print(f"  check {key}: glossary says {en} = {text}, line says: {line!r}")
+
+    print("3/3 Lettering", flush=True)
+    changed, tight = write(chapter, output, chapter.zip, chapter.names, net, lang, lambda i: progress("letter", i, total))
+    print(f"Done: {changed} of {total} pages translated in {time.monotonic() - started:.0f} s -> {output}", flush=True)
+    if tight:
+        print(f"Did not fit, check by eye: {', '.join(tight)}")
+
+
+def redraw(path, output, names, net, lang):
+    """Letter some pages of a finished file again, after a correction."""
+    chapter = Chapter(path)
+    unknown = [n for n in names if n not in chapter.names]
+    if unknown or not output.is_file():
+        raise Stop(f"Unknown page: {', '.join(unknown)}" if unknown else "This file has not been translated yet.")
+    with zipfile.ZipFile(output) as finished:
+        write(chapter, output, finished, names, net, lang, lambda i: None)
+
+
+def write(chapter, output, source, names, net, lang, tick):
+    """Write the output: `names` lettered from the original, everything else copied from source."""
+    analysis, translation = chapter.analysis, chapter.translation(lang)
+    changed, tight, done = 0, [], 0
+    output.parent.mkdir(parents=True, exist_ok=True)
+    partial = output.with_name(output.name + ".part")
+    try:
+        with zipfile.ZipFile(partial, "w", zipfile.ZIP_STORED) as z:
+            for name in chapter.files:
+                data = None
+                if name in names:
+                    image, small = letter(chapter.page(name), analysis.get(name, []), translation, net, lang)
+                    tight += small
+                    if image:
+                        buffer = io.BytesIO()
+                        kind = {".png": "PNG", ".webp": "WEBP", ".avif": "AVIF"}.get(Path(name).suffix.lower(), "JPEG")
+                        image.save(buffer, kind, **({} if kind == "PNG" else {"quality": 93}))
+                        data = buffer.getvalue()
+                        changed += 1
+                    else:
+                        data = chapter.zip.read(name)
+                    done += 1
+                    tick(done)
+                elif Path(name).name.lower() == "comicinfo.xml":
+                    data = language_info(chapter.zip.read(name).decode("utf-8"), lang).encode("utf-8")
+                z.writestr(name, source.read(name) if data is None else data)
+        partial.replace(output)
+    finally:
+        partial.unlink(missing_ok=True)
+    return changed, tight
+
+
+def language_info(xml, lang):
+    if "<LanguageISO>" in xml:
+        return re.sub(r"<LanguageISO>.*?</LanguageISO>", f"<LanguageISO>{lang}</LanguageISO>", xml)
+    return xml.replace("</ComicInfo>", f"  <LanguageISO>{lang}</LanguageISO>\n</ComicInfo>")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("cbz", type=Path, nargs="+", help="chapters or volumes, translated in this order")
+    parser.add_argument("-o", "--output", type=Path,
+                        help="a folder, or a .cbz for a single chapter (default: next to the input)")
+    parser.add_argument("--lang", choices=LANGUAGES, default=os.environ.get("SCANTRADARR_LANGUAGE", "fr"),
+                        help="language to translate into (default: SCANTRADARR_LANGUAGE, else fr)")
+    parser.add_argument("--model", default=os.environ.get("CLAUDE_MODEL", "sonnet"), help="Claude model (default: sonnet)")
+    parser.add_argument("--redo", action="store_true",
+                        help="ignore the saved reading and translation, and the check for files already in that language")
+    parser.add_argument("--series", help="whose glossary to use (default: the series named in the file)")
+    parser.add_argument("--pages", nargs="+", metavar="PAGE", help="only letter these pages again (one chapter)")
+    args = parser.parse_args()
+    chapters = []
+    for path in args.cbz:  # a file, or a quoted pattern such as "Hell Mode/*Ch. 007[2-6]*.cbz"
+        found = [path] if path.is_file() else [
+            Path(f) for f in sorted(glob.glob(str(path))) if f.lower().endswith(".cbz") 
+            and not re.search(r"\[[A-Z]{2}(-[A-Z]{2})?\]\.cbz$", f)]
+        if not found:
+            raise Stop(f"Not found: {path}")
+        chapters += found
+    single = args.output and args.output.suffix.lower() == ".cbz"
+    if len(chapters) > 1 and (single or args.pages):
+        raise Stop("This works on a single chapter.")
+    net = functools.cache(session)  # load each model once for all chapters
+    for cbz in chapters:
+        print(f"== {cbz.name}", flush=True)
+        output = args.output if single else (args.output or cbz.parent) / f"{cbz.stem} [{args.lang.upper()}].cbz"
+        if args.pages:
+            redraw(cbz, output, args.pages, net, args.lang)
+        else:
+            translate_chapter(cbz, output, args.model, net, args.lang, args.redo, args.series)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except PlanLimit as limit:
+        print(f"Claude plan limit: {limit}", file=sys.stderr)
+        sys.exit(PLAN_LIMIT)
+    except Stop as problem:
+        sys.exit(str(problem))

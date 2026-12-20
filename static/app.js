@@ -1,0 +1,556 @@
+const view = document.getElementById("view");
+let langs = null;     // { default, languages: { code: { name, forms } } }
+let leave = null;      // stops the current screen's timer
+let dirty = () => false; // are there unsaved changes on this screen?
+
+// ------------------------------------------------------------------ icons
+
+const shapes = {
+  library: "M4 4h4v16H4zM10 4h4v16h-4zM16.5 5.2l3.4-.9 3 15.4-3.4.8z",
+  activity: "M3 12h4l3-8 4 16 3-8h4",
+  glossary: "M12 6c-2-1.6-5-2-9-2v14c4 0 7 .4 9 2 2-1.6 5-2 9-2V4c-4 0-7 .4-9 2zM12 6v14",
+  back: "M15 5l-7 7 7 7", next: "M9 5l7 7-7 7", close: "M6 6l12 12M18 6L6 18",
+  download: "M12 4v11M7 11l5 5 5-5M4 20h16", redo: "M20 12a8 8 0 1 1-2.5-5.8M20 3v5h-5",
+  edit: "M4 20l1-4L16 5l3 3L8 19zM14 7l3 3", translate: "M3 6h10M8 3v3M5 6c1 4 4 7 7 8M11 6c-1 4-4 7-8 8M12 21l4.5-11L21 21M13.6 17h5.8",
+  settings: "M4 7h9M19 7h1M4 17h1M11 17h9M16 4.500a2.500 2.500 0 1 0 0 5a2.500 2.500 0 1 0 0-5M8 14.500a2.500 2.500 0 1 0 0 5a2.500 2.500 0 1 0 0-5",
+  folder: "M3 6h6l2 2.500h10V19H3z",
+  log: "M5 6h14M5 12h14M5 18h9",
+};
+function icon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"), path = document.createElementNS(svg.namespaceURI, "path");
+  svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("class", "icon"); svg.setAttribute("aria-hidden", "true");
+  path.setAttribute("d", shapes[name]); svg.append(path);
+  return svg;
+}
+
+// ---------------------------------------------------------------- helpers
+
+function h(tag, props = {}, ...children) {
+  const [name, ...classes] = tag.split(".");
+  const node = document.createElement(name);
+  if (classes.length) node.className = classes.join(" ");
+  for (const [key, value] of Object.entries(props)) {
+    if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else if (key in node && typeof value !== "string") node[key] = value;
+    else if (value !== null && value !== undefined && value !== false) node.setAttribute(key, value === true ? "" : value);
+  }
+  node.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
+  return node;
+}
+
+async function api(path, method = "GET", body) {
+  let reply;
+  try {
+    reply = await fetch(path, { method, headers: body ? { "Content-Type": "application/json" } : {}, body: body && JSON.stringify(body) });
+  } catch {
+    throw new Error("The server is not answering.");
+  }
+  if (reply.status === 401) { location.href = "/login"; return new Promise(() => {}); }
+  const data = await reply.json().catch(() => ({}));
+  if (!reply.ok) throw new Error(typeof data.detail === "string" ? data.detail : `The server refused the request (${reply.status}).`);
+  return data;
+}
+
+let toastTimer;
+function toast(text, bad = false) {
+  const box = document.getElementById("toast");
+  box.textContent = text;
+  box.className = bad ? "bad" : "";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (box.textContent = ""), bad ? 9000 : 4000);
+}
+
+const attempt = (action) => async (event) => {
+  const button = event?.currentTarget;
+  if (button instanceof HTMLButtonElement) button.disabled = true;
+  try { await action(event); } catch (error) { toast(error.message, true); } finally { if (button instanceof HTMLButtonElement) button.disabled = false; }
+};
+const count = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+const q = encodeURIComponent;
+const reviewLink = (path, page = 1) => `#/review/${q(path)}/${page}`;
+
+function every(seconds, action) {
+  const timer = setInterval(() => document.hidden || action().catch(() => {}), seconds * 1000);
+  return () => clearInterval(timer);
+}
+
+const iconButton = (name, label, props) => h(props.href ? "a.btn.small" : "button.btn.small", { title: label, "aria-label": label, ...props }, icon(name));
+const pill = (text, colour) => h(`span.pill.${colour}`, {}, text);
+const size = (bytes) => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : bytes >= 1e6 ? `${Math.round(bytes / 1e6)} MB` : `${Math.max(1, Math.round(bytes / 1e3))} kB`;
+const seriesLink = (name) => `#/series/${q(name)}`;
+const coverOf = (name) => `/api/cover?series=${q(name)}`;
+const empty = (name, title, ...hint) => h("div.empty", {}, icon(name), h("h2", {}, title), h("p", {}, ...hint));
+
+/* Every screen is a toolbar with the title and tools, above the content. */
+function screen(title, tools, ...content) {
+  view.replaceChildren(h("div.toolbar", {}, h("h1", {}, title), ...tools), h("div.content", {}, ...content));
+}
+
+function cover(name) {
+  const img = h("img", { src: coverOf(name), alt: "", loading: "lazy" });
+  img.addEventListener("error", () => img.remove());
+  return img;
+}
+
+function stateOf(file, queue) {
+  const item = queue.items.find((i) => i.path === file.path);
+  if (item?.state === "waiting" || item?.state === "running") return item.state;
+  if (file.translated) return file.linked ? "linked" : "done";
+  return item?.state === "failed" ? "failed" : "todo";
+}
+const pills = { waiting: ["In the queue", "gray"], running: ["Translating", "blue"], done: ["Translated", "green"], linked: ["Already translated", "green"], failed: ["Failed", "red"], todo: ["Not translated", "orange"] };
+
+const languageName = (code) => langs.languages[code].name;
+const supported = () => `Only ${Object.values(langs.languages).map((l) => l.name).join(", ")} is supported for now.`;
+const languageOptions = (chosen) => Object.entries(langs.languages).map(([code, l]) => h("option", { value: code, selected: code === chosen }, l.name));
+
+function showCount(queue) {
+  const open = queue.items.filter((i) => i.state === "waiting" || i.state === "running").length;
+  for (const badge of document.querySelectorAll(".count")) badge.textContent = open || "";
+}
+
+// ---------------------------------------------------------------- library
+
+async function libraryScreen() {
+  let series, snapshot = "", filter = "", show = "all";
+  const grid = h("div.posters"), total = h("span.dim");
+  const search = h("input", { type: "search", placeholder: "Search library", "aria-label": "Search library", oninput: () => { filter = search.value.trim().toLowerCase(); draw(); } });
+  const which = h("select", { "aria-label": "Show", onchange: () => { show = which.value; draw(); } },
+    h("option", { value: "all" }, "All series"), h("option", { value: "todo" }, "Not finished"), h("option", { value: "done" }, "All translated"));
+
+  function draw() {
+    const shown = series.filter((s) => {
+      const done = s.files.filter((f) => f.translated).length;
+      return s.name.toLowerCase().includes(filter) && (show === "all" || (show === "done") === (done === s.files.length && done > 0));
+    });
+    total.textContent = shown.length === series.length ? "" : `${shown.length} of ${series.length}`;
+    if (!series.length) return grid.replaceChildren(empty("library", "No CBZ files found", "Choose the folder that holds your series in ", h("a", { href: "#/settings" }, "Settings"), "."));
+    if (!shown.length) return grid.replaceChildren(empty("library", "No matches", "No series fits this search."));
+    grid.replaceChildren(...shown.map((s) => {
+      const done = s.files.filter((f) => f.translated).length, bar = h("i");
+      bar.style.width = `${s.files.length ? done / s.files.length * 100 : 0}%`;
+      bar.classList.toggle("full", done === s.files.length);
+      return h("a.poster", { href: seriesLink(s.name) }, cover(s.name),
+        h("span.poster-text", {}, h("strong", {}, s.name), h("small", {}, `${done} / ${s.files.length}`)), h("span.poster-bar", {}, bar));
+    }));
+  }
+
+  async function load() {
+    const [found, queue] = await Promise.all([api("/api/library"), api("/api/queue")]);
+    showCount(queue);
+    const now = JSON.stringify(found);
+    if (now !== snapshot) { snapshot = now; series = found; draw(); }
+  }
+  await load();
+  screen("Library", [total, which, search], grid);
+  return every(10, load);
+}
+
+// ----------------------------------------------------------------- series
+
+const backToLibrary = () => h("a.btn", { href: "#/" }, icon("back"), "Library");
+
+/* Cover, progress, language and the two tabs, shared by the files and the glossary of a series. */
+function banner(name, tab) {
+  const summary = h("p.dim"), progress = h("i");
+  const language = h("select", { id: "language", onchange: attempt(async () => {
+    if (dirty() && !confirm("Leave without saving your changes?")) { language.value = before; return; }
+    await api("/api/series", "PUT", { series: name, language: language.value || null });
+    dirty = () => false;
+    toast("Language saved");
+    await route(true);
+  }) });
+  let before = "";
+  const link = (key, icons, text, to) => h("a", { href: to, "aria-current": key === tab && "page" }, icon(icons), text);
+  return {
+    node: h("div.head", {},
+      h("div.banner", {}, h("div.backdrop", {}, cover(name)), h("div.cover", {}, cover(name)), h("div.about", {}, h("h2", {}, name), summary, h("div.meter", {}, progress),
+        h("div.language", {}, h("label", { for: "language" }, "Translate into"), language, h("span", {}, supported())))),
+      h("div.tabs", {}, link("files", "library", "Files", seriesLink(name)), link("glossary", "glossary", "Glossary", `${seriesLink(name)}/glossary`))),
+    update({ files, language: code, own_language: own }) {
+      before = own ? code : "";
+      if (document.activeElement !== language)
+        language.replaceChildren(h("option", { value: "", selected: !own }, `Default (${languageName(langs.default)})`), ...languageOptions(own && code));
+      const done = files.filter((f) => f.translated).length;
+      summary.textContent = `${done} of ${count(files.length, "file")} in ${languageName(code)}, ${size(files.reduce((sum, f) => sum + f.size, 0))} in the library`;
+      progress.style.width = `${files.length ? done / files.length * 100 : 0}%`;
+      progress.classList.toggle("full", done === files.length);
+    },
+  };
+}
+
+async function seriesScreen(name) {
+  const picked = new Set();
+  let last = null, series, queue, snapshot = "";
+  const body = h("div"), bar = h("div.selection", { hidden: true }), top = banner(name, "files"), rest = h("button.btn", { onclick: () => { series.files.filter((f) => ["todo", "failed"].includes(state(f))).forEach((f) => picked.add(f.path)); draw(); } });
+  const state = (file) => stateOf(file, queue);
+
+  const add = (files, redo = false) => attempt(async () => {
+    queue = await api("/api/queue", "POST", { paths: files.map((f) => f.path), redo });
+    files.forEach((f) => picked.delete(f.path));
+    showCount(queue); draw();
+    toast(`${count(files.length, "file")} added to the queue`);
+  });
+  const again = (files) => (event) => confirm(`Translate ${count(files.length, "file")} from scratch, even if already in ${languageName(series.language)}? This replaces your corrections and uses your Claude plan.`) && add(files, true)(event);
+
+  function pick(files, index, shift) {
+    const on = !picked.has(files[index].path), from = shift && last !== null && last.group === files[0].volume ? last.index : index;
+    for (const f of files.slice(Math.min(from, index), Math.max(from, index) + 1))
+      if (!["waiting", "running"].includes(state(f))) on ? picked.add(f.path) : picked.delete(f.path);
+    last = { group: files[0].volume, index };
+    draw();
+  }
+
+  function table(title, files) {
+    if (!files.length) return null;
+    const free = files.filter((f) => !["waiting", "running"].includes(state(f)));
+    const all = h("input", { type: "checkbox", "aria-label": `Select all ${title.toLowerCase()}`, checked: free.length > 0 && free.every((f) => picked.has(f.path)), onchange: () => { free.forEach((f) => all.checked ? picked.add(f.path) : picked.delete(f.path)); draw(); } });
+    return h("section", {}, h("h2.group", {}, title, h("span.dim", {}, `${files.filter((f) => f.translated).length} / ${files.length}`)),
+      h("table.files", {}, h("thead", {}, h("tr", {}, h("th.tick", {}, all), h("th", {}, "Title"), h("th.size", {}, "Size"), h("th.status", {}, "Status"), h("th.acts", {}))),
+        h("tbody", {}, files.map((f, i) => {
+          const now = state(f), busy = now === "waiting" || now === "running";
+          return h(`tr${picked.has(f.path) ? ".picked" : ""}`, {},
+            h("td.tick", {}, h("input", { type: "checkbox", "data-key": f.path, "aria-label": `Select ${f.label}`, checked: picked.has(f.path), disabled: busy, onclick: (e) => pick(files, i, e.shiftKey) })),
+            h("td", {}, now === "done" ? h("a", { href: reviewLink(f.path) }, f.label) : f.label), h("td.size.dim", {}, size(f.size)), h("td.status", {}, pill(...pills[now])),
+            h("td.acts", {}, h("div", {},
+              now === "done" && [iconButton("edit", `Review ${f.label}`, { href: reviewLink(f.path) }), iconButton("download", `Download ${f.label}`, { href: `/api/download?path=${q(f.path)}` })],
+              now === "linked" && iconButton("download", `Download ${f.label}`, { href: `/api/download?path=${q(f.path)}` }),
+              (now === "todo" || now === "failed") && iconButton("translate", `Translate ${f.label}`, { onclick: add([f]) }))));
+        }))));
+  }
+
+  function draw() {
+    const focus = document.activeElement?.dataset?.key;
+    const { files, orphans } = series, left = files.filter((f) => ["todo", "failed"].includes(state(f))).length;
+    top.update(series);
+    rest.hidden = !left;
+    rest.textContent = `Select ${left} not translated`;
+    body.replaceChildren(...[table("Volumes", files.filter((f) => f.volume)), table("Chapters", files.filter((f) => !f.volume)),
+      orphans.length > 0 && h("section", {}, h("h2.group", {}, "English version gone"),
+        h("p.dim", {}, "These were usually merged into a volume. Their translation is reused when you translate that volume."),
+        h("table.files", {}, h("tbody", {}, orphans.map((f) => h("tr", {}, h("td", {}, f.label), h("td.acts", {}, h("div", {}, h("button.btn.small", { onclick: attempt(async () => {
+          if (!confirm(`Delete the translated version of ${f.label}? Its translation stays saved for reuse.`)) return;
+          await api(`/api/translated?path=${q(f.path)}`, "DELETE"); await load(); toast("Deleted");
+        }) }, "Delete translated file"))))))))].filter(Boolean));
+    if (focus) body.querySelector(`[data-key="${CSS.escape(focus)}"]`)?.focus();
+    const chosen = files.filter((f) => picked.has(f.path)), todo = chosen.filter((f) => ["todo", "failed"].includes(state(f))), redo = chosen.filter((f) => ["done", "linked"].includes(state(f)));
+    bar.hidden = !chosen.length;
+    bar.replaceChildren(...[h("p", {}, `${count(chosen.length, "file")} selected (${size(chosen.reduce((sum, f) => sum + f.size, 0))})`),
+      h("button.btn", { onclick: () => { picked.clear(); draw(); } }, "Clear selection"),
+      redo.length > 0 && h("button.btn", { onclick: again(redo) }, icon("redo"), redo.some((f) => f.linked) ? `Translate ${redo.length} anyway` : `Translate ${redo.length} again`),
+      todo.length > 0 && h("button.btn.primary", { onclick: add(todo) }, icon("translate"), `Translate ${count(todo.length, "file")}`)].filter(Boolean));
+  }
+
+  async function load() {
+    const [found, now] = await Promise.all([api("/api/library"), api("/api/queue")]);
+    const mine = found.find((s) => s.name === name);
+    if (!mine) throw new Error("This series is not in the library any more.");
+    showCount(now);
+    const key = JSON.stringify([mine, now.items.map((i) => [i.path, i.state])]);
+    if (key !== snapshot) { snapshot = key; series = mine; queue = now; draw(); }
+  }
+  await load();
+  screen("", [backToLibrary(), h("span.gap"), rest], top.node,
+    body, bar);
+  return every(5, load);
+}
+
+// --------------------------------------------------------------- activity
+
+const stages = { read: ["Reading", "page"], translate: ["Translating", "part"], letter: ["Lettering", "page"] };
+
+async function activityScreen(tab) {
+  const history = tab === "history", body = h("div"), open = new Set();
+  let snapshot = "";
+  const act = (path, method, done) => attempt(async () => { draw(await api(path, method)); if (done) toast(done); });
+
+  function bar(i) {
+    if (i.state !== "running") return null;
+    const [verb, unit] = stages[i.stage] ?? stages.read, fill = h("i");
+    fill.style.width = `${i.total ? i.done / i.total * 100 : 0}%`;
+    return h("div.progress", {}, fill, h("span", {}, i.total ? `${verb}, ${unit} ${i.done} of ${i.total}` : verb));
+  }
+
+  function rows(i) {
+    const label = `${i.series} ${i.label}`, shown = open.has(i.id);
+    const row = h("tr", {},
+      h("td", {}, i.state === "done" && !i.linked ? h("a", { href: reviewLink(i.path) }, label) : label, i.message && h("div.problem", {}, i.message)),
+      h("td.status", {}, pill(...pills[i.linked ? "linked" : i.state])),
+      history ? h("td.when.dim", {}, i.finished ? new Date(i.finished * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "") : h("td.bar", {}, bar(i)),
+      h("td.acts", {}, h("div", {},
+        i.state === "done" && !i.linked && iconButton("edit", `Review ${label}`, { href: reviewLink(i.path) }),
+        i.state === "failed" && iconButton("redo", `Try ${label} again`, { onclick: attempt(async () => { draw(await api("/api/queue", "POST", { paths: [i.path] })); toast("Added to the queue"); }) }),
+        i.log.length > 0 && iconButton("log", `Log of ${label}`, { "aria-expanded": String(shown), onclick: () => { shown ? open.delete(i.id) : open.add(i.id); snapshot = ""; load().catch(() => {}); } }),
+        (i.state === "waiting" || i.state === "running") && iconButton("close", `${i.state === "running" ? "Stop" : "Remove"} ${label}`, { onclick: (e) => (i.state === "waiting" || confirm("Stop this translation? Finished parts are kept.")) && act(`/api/queue/${i.id}`, "DELETE", i.state === "running" ? "Stopped" : "Removed")(e) }))));
+    return shown ? [row, h("tr.log", {}, h("td", { colSpan: 4 }, h("pre", {}, i.log.join("\n"))))] : [row];
+  }
+
+  function draw(queue) {
+    showCount(queue);
+    const now = JSON.stringify(queue);
+    if (now === snapshot) return;
+    snapshot = now;
+    const focus = document.activeElement?.closest?.("table") ? document.activeElement.getAttribute("aria-label") : null;
+    const items = queue.items.filter((i) => history === ["done", "failed"].includes(i.state));
+    history ? items.sort((a, b) => b.finished - a.finished) : items.sort((a, b) => (b.state === "running") - (a.state === "running"));
+    const until = queue.paused?.until && new Date(queue.paused.until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    body.replaceChildren(...[
+      queue.paused && h("div.notice", {}, h("p", {}, h("strong", {}, "The queue is paused. "), queue.paused.message, until ? ` It tries again at ${until}.` : " Fix this, then resume."), h("button.btn", { onclick: act("/api/queue/resume", "POST") }, "Resume now")),
+      items.length ? h("table.files", {}, h("thead", {}, h("tr", {}, h("th", {}, "Title"), h("th.status", {}, "Status"), h(history ? "th.when" : "th.bar", {}, history ? "Finished" : "Progress"), h("th.acts", {}))), h("tbody", {}, items.flatMap(rows)))
+        : history ? empty("activity", "No history yet", "Finished translations show up here.") : empty("activity", "The queue is empty", "Pick volumes or chapters in the ", h("a", { href: "#/" }, "library"), "."),
+    ].filter(Boolean));
+    if (focus) body.querySelector(`[aria-label="${CSS.escape(focus)}"]`)?.focus();
+  }
+
+  const load = async () => draw(await api("/api/queue"));
+  await load();
+  screen(history ? "History" : "Queue", [], body);
+  return every(2, load);
+}
+
+// --------------------------------------------------------------- glossary
+
+async function glossaryScreen(name) {
+  const url = `/api/glossary?series=${q(name)}`, library = await api("/api/library"), top = banner(name, "glossary");
+  const series = library.find((s) => s.name === name);
+  if (!series) throw new Error("This series is not in the library any more.");
+  top.update(series);
+  let data = await api(url), filter = "";
+  const language = languageName(data.language), forms = langs.languages[data.language].forms;
+  const terms = h("tbody"), pairs = h("tbody"), total = h("h2");
+  const change = async (body, message) => { data = await api(url, "PATCH", body); draw(); toast(message); };
+
+  function draw() {
+    total.textContent = count(Object.keys(data.terms).length, "term");
+    const match = (text) => text.toLowerCase().includes(filter);
+    terms.replaceChildren(...Object.entries(data.terms).filter(([en, fr]) => match(en) || match(fr)).map(([en, fr]) => {
+      const field = h("input", { "aria-label": `${language} for ${en}`, lang: data.language, onchange: attempt(async () => {
+        if (field.value.trim()) await change({ terms: { [en]: field.value } }, "Saved"); else field.value = fr;
+      }) });
+      field.value = fr;
+      return h("tr", {}, h("td", {}, en), h("td", {}, field), h("td.acts", {}, h("div", {}, iconButton("close", `Delete ${en}`, { onclick: attempt(() => change({ terms: { [en]: null } }, `Deleted ${en}`)) }))));
+    }));
+    pairs.replaceChildren(...Object.entries(data.address).map(([pair, form]) => {
+      const field = h("select", { "aria-label": pair, onchange: attempt(() => change({ address: { [pair]: field.value } }, "Saved")) }, forms.map((f) => h("option", { value: f, selected: f === form }, f)));
+      return h("tr", {}, h("td", {}, pair.replace(" -> ", " to ")), h("td", {}, field), h("td.acts", {}, h("div", {}, iconButton("close", `Delete ${pair}`, { onclick: attempt(() => change({ address: { [pair]: null } }, "Deleted")) }))));
+    }));
+  }
+
+  const en = h("input", { placeholder: "English", "aria-label": "New English term" }), fr = h("input", { placeholder: language, "aria-label": `New ${language} term` });
+  const from = h("input", { placeholder: "Who speaks", "aria-label": "Who speaks" }), to = h("input", { placeholder: "To whom", "aria-label": "To whom" });
+  const form = h("select", { "aria-label": forms.join(" or ") }, forms.map((f) => h("option", {}, f)));
+  const notes = h("textarea", { rows: 6, "aria-label": "Style notes" });
+  notes.value = data.notes.join("\n\n");
+  const search = h("input", { type: "search", placeholder: "Find a term", "aria-label": "Find a term", oninput: () => { filter = search.value.toLowerCase(); draw(); } });
+
+  screen("", [backToLibrary(), h("span.gap"), search], top.node, h("div.narrow", {},
+    h("p.hint", {}, `This glossary is for ${name} in ${language}. Every new translation follows it, and adds the names and terms it meets. Changing it doesn't touch files that are already translated: correct those in Review.`),
+    h("div.book", {},
+      h("section", {}, h("h2", {}, "Style notes"), h("p.hint", {}, "Instructions for the translator, separated by an empty line."),
+        notes, h("div.tools", {}, h("button.btn", { onclick: attempt(() => change({ notes: notes.value.split(/\n\s*\n/) }, "Notes saved")) }, "Save notes"))),
+      h("section", {}, total,
+        h("form.tools", { onsubmit: (e) => { e.preventDefault(); attempt(async () => {
+          if (!en.value.trim() || !fr.value.trim()) throw new Error(`Fill in the English and the ${language}.`);
+          await change({ terms: { [en.value]: fr.value } }, `Added ${en.value}`); en.value = fr.value = ""; en.focus();
+        })(); } }, en, fr, h("button.btn", {}, "Add term")),
+        h("table.files", {}, h("thead", {}, h("tr", {}, h("th", {}, "English"), h("th", {}, language), h("th.acts", {}))), terms)),
+      h("section", {}, h("h2", {}, `${forms.join(" or ").replace(/^./, (c) => c.toUpperCase())}`),
+        h("form.tools", { onsubmit: (e) => { e.preventDefault(); attempt(async () => {
+          if (!from.value.trim() || !to.value.trim()) throw new Error("Fill in who speaks and to whom.");
+          await change({ address: { [`${from.value.trim()} -> ${to.value.trim()}`]: form.value } }, "Added"); from.value = to.value = "";
+        })(); } }, from, to, form, h("button.btn", {}, "Add pair")),
+        h("table.files", {}, h("thead", {}, h("tr", {}, h("th", {}, "Who to whom"), h("th", {}, "Form"), h("th.acts", {}))), pairs)))));
+  dirty = () => notes.value !== data.notes.join("\n\n");
+  draw();
+}
+
+// ----------------------------------------------------------------- review
+
+async function reviewScreen(path, number) {
+  let data = await api(`/api/review?path=${q(path)}`), edits = {}, on = null;
+  const at = Math.min(Math.max(1, number), data.pages.length) - 1, page = data.pages[at];
+  const image = (side) => `/api/page?path=${q(path)}&name=${q(page.name)}&side=${side}&v=${data.version}`;
+  const go = (n) => { location.hash = reviewLink(path, n); };
+  dirty = () => Object.keys(edits).length > 0;
+
+  const sheets = { original: h("div.sheet.original"), translated: h("div.sheet") }, list = h("div.lines");
+  const save = h("button.btn.primary", { disabled: true, onclick: attempt(async () => {
+    sheets.translated.classList.add("busy");
+    save.textContent = "Redrawing the page";
+    try {
+      data = await api("/api/review", "PUT", { path, page: page.name, lines: edits });
+      page.lines = data.pages[at].lines;
+      edits = {};
+      draw();
+      toast("Page redrawn");
+    } finally { sheets.translated.classList.remove("busy"); save.textContent = "Save and redraw page"; setTimeout(() => (save.disabled = !dirty())); }
+  }) }, "Save and redraw page");
+
+  function choose(id, from) {
+    on = id;
+    for (const node of view.querySelectorAll("[data-line]")) node.classList.toggle("on", node.dataset.line === id);
+    if (from !== "list") {
+      const row = list.querySelector(`.line[data-line="${CSS.escape(id)}"]`);
+      row.scrollIntoView({ block: "nearest" });
+      row.querySelector("textarea").focus({ preventScroll: true });
+    }
+  }
+
+  function draw() {
+    for (const [side, sheet] of Object.entries(sheets)) {
+      const img = h("img", { src: image(side), alt: `${side === "original" ? "Original" : languageName(data.language)} page ${at + 1}` });
+      img.addEventListener("load", () => sheet.append(...page.lines.map((line) => {
+        const [x1, y1, x2, y2] = line.box, spot = h("button.spot", { "data-line": line.id, "aria-label": line.en, onclick: () => choose(line.id) });
+        Object.assign(spot.style, { left: `${x1 / img.naturalWidth * 100}%`, top: `${y1 / img.naturalHeight * 100}%`, width: `${(x2 - x1) / img.naturalWidth * 100}%`, height: `${(y2 - y1) / img.naturalHeight * 100}%` });
+        spot.classList.toggle("on", line.id === on);
+        return spot;
+      })));
+      sheet.replaceChildren(img);
+    }
+    list.replaceChildren(...page.lines.map((line) => {
+      const text = h("textarea", { id: `text-${line.id}`, rows: 1, lang: data.language }), keep = h("input", { type: "checkbox", id: `skip-${line.id}` });
+      text.value = line.text; keep.checked = line.skip;
+      const row = h("div.line", { "data-line": line.id, onfocusin: () => on !== line.id && choose(line.id, "list") },
+        h("label", { for: text.id }, line.en), text,
+        h("div.under", {}, keep, h("label", { for: keep.id }, "Leave in English")),
+        line.warning && h("p.warning", {}, line.warning));
+      const changed = () => {
+        row.classList.toggle("skip", keep.checked);
+        if (text.value.trim() === line.text && keep.checked === line.skip) delete edits[line.id];
+        else edits[line.id] = { text: text.value, skip: keep.checked };
+        save.disabled = !dirty();
+      };
+      text.addEventListener("input", () => { if (line.skip && text.value.trim()) keep.checked = false; changed(); });
+      keep.addEventListener("change", changed);
+      row.classList.toggle("skip", line.skip);
+      row.classList.toggle("on", line.id === on);
+      return row;
+    }), page.lines.length ? h("div.save", {}, save) : h("p.line", {}, "No English text was found on this page."));
+  }
+
+  const jump = h("select", { "aria-label": "Page", onchange: () => go(Number(jump.value)) }, data.pages.map((p, i) => h("option", { value: String(i + 1), selected: i === at }, `Page ${i + 1} of ${data.pages.length}`)));
+  screen(`${data.series} ${data.label}`, [
+    h("a.btn", { href: seriesLink(data.series) }, icon("back"), "Series"), h("a.btn", { href: `${seriesLink(data.series)}/glossary` }, icon("glossary"), "Glossary"),
+    h("a.btn", { href: `/api/download?path=${q(path)}` }, icon("download"), "Download"),
+    h("div.pager", {}, iconButton("back", "Previous page", { disabled: at === 0, onclick: () => go(at) }), jump, iconButton("next", "Next page", { disabled: at === data.pages.length - 1, onclick: () => go(at + 2) }))],
+    h("div.desk", {}, sheets.original, sheets.translated, list));
+  draw();
+}
+
+// --------------------------------------------------------------- settings
+
+/* A window to walk through the folders the app can see. Resolves to a path, or null. */
+function chooseFolder(title, start) {
+  return new Promise((resolve) => {
+    let here = start;
+    const path = h("p.where"), list = h("div.folders"), use = h("button.btn.primary", { onclick: () => finish(here) }, "Use this folder");
+    const box = h("dialog", { "aria-label": title, oncancel: (e) => { e.preventDefault(); finish(null); } },
+      h("h2", {}, title), path, list, h("div.ends", {}, h("button.btn", { onclick: () => finish(null) }, "Cancel"), use));
+    const finish = (value) => { box.close(); box.remove(); resolve(value); };
+    const row = (name, label, to) => h("button.folder", { onclick: attempt(() => go(to)) }, icon(name), label);
+    async function go(to) {
+      const found = await api(`/api/folders?path=${q(to)}`);
+      here = found.path;
+      path.textContent = here;
+      list.replaceChildren(...[found.parent && row("back", "Up one folder", found.parent),
+        ...found.folders.map((name) => row("folder", name, `${here === "/" ? "" : here}/${name}`)),
+        !found.folders.length && h("p.dim", {}, "No folders in here.")].filter(Boolean));
+      list.scrollTop = 0;
+    }
+    view.append(box);
+    box.showModal();
+    go(start).catch((error) => { toast(error.message, true); finish(null); });
+  });
+}
+
+async function settingsScreen() {
+  let saved = await api("/api/settings");
+  const field = (id, label, hint) => {
+    const input = h("input", { id, type: "text", spellcheck: "false", autocomplete: "off", oninput: () => update() }), note = h("p.warning");
+    input.value = saved[id];
+    const browse = h("button.btn", { type: "button", onclick: attempt(async () => {
+      const path = await chooseFolder(label, input.value);
+      if (path !== null) { input.value = path; update(); }
+      browse.focus();
+    }) }, icon("folder"), "Browse");
+    return { input, note, row: h("div.setting", {}, h("label", { for: id }, label), h("div.tools", {}, input, browse), h("p.hint", {}, hint), note) };
+  };
+  const library = field("library", "Library folder", "Where your manga are, with one folder per series. The app never changes these files.");
+  const out = field("out", "Translated folder", "Where the translated files go, with the same file names as in the library. If the last folder of the path doesn't exist, it is created.");
+  const example = h("p.hint"), pattern = h("input", { id: "pattern", type: "text", spellcheck: "false", autocomplete: "off", oninput: () => update() });
+  pattern.value = saved.pattern;
+  const warning = h("div.notice", {}, h("p")), save = h("button.btn.primary", { type: "submit" }, "Save settings"), language = h("select", { id: "default-language", onchange: () => update() }, languageOptions(saved.language));
+  const changed = () => library.input.value !== saved.library || out.input.value !== saved.out || language.value !== saved.language || pattern.value !== saved.pattern;
+  function update() {
+    save.disabled = !changed();
+    library.note.textContent = saved.library_missing && library.input.value === saved.library ? "This folder doesn't exist at the moment." : "";
+    out.note.textContent = saved.out_missing && out.input.value === saved.out ? "This folder doesn't exist at the moment." : "";
+    const ready = pattern.value.includes("{series}") && pattern.value.includes("{lang}");
+    example.textContent = ready ? `Naruto in ${languageName(language.value)} goes to ${out.input.value.replace(/\/$/, "")}/${pattern.value.trim().replaceAll("{lang}", language.value.toUpperCase()).replaceAll("{series}", "Naruto")}`
+      : "Use both {series} and {lang}, so that languages never mix.";
+    warning.hidden = !saved.warning || changed();
+    warning.firstChild.textContent = saved.warning ?? "";
+  }
+  screen("Settings", [], h("form.narrow", { onsubmit: (event) => { event.preventDefault(); attempt(async () => {
+    saved = await api("/api/settings", "PUT", { library: library.input.value, out: out.input.value, language: language.value, pattern: pattern.value });
+    langs = await api("/api/languages");
+    library.input.value = saved.library; out.input.value = saved.out; pattern.value = saved.pattern;
+    update(); toast("Settings saved");
+  })(); } }, warning, h("section.card", {}, h("h2", {}, "Folders"), library.row, out.row,
+    h("div.setting", {}, h("label", { for: "pattern" }, "Series folder names"), h("div.tools", {}, pattern), example,
+      h("p.hint", {}, "{series} is the name of the series and {lang} the language code. A / makes a folder inside another. Saving a change renames the series folders that are already there.")),
+    h("p.hint", {}, "If you change the translated folder, files already in the old one stay there: move them yourself if you want to keep them in the list.")),
+    h("section.card", {}, h("h2", {}, "Language"), h("div.setting", {}, h("label", { for: "default-language" }, "Translate into"), h("div.tools", {}, language),
+      h("p.hint", {}, `${supported()} A series can have its own language, chosen on its page.`))), save));
+  dirty = changed;
+  update();
+}
+
+// ----------------------------------------------------------------- router
+
+// The Activity group in the sidebar. On a phone it opens as a small menu above the bar.
+const menu = document.getElementById("activity"), menuLinks = document.getElementById("activity-links"), phone = matchMedia("(max-width: 48rem)");
+function openMenu(open) {
+  menu.setAttribute("aria-expanded", String(open));
+  menuLinks.hidden = !open;
+}
+menu.addEventListener("click", () => openMenu(menuLinks.hidden));
+menuLinks.addEventListener("click", () => phone.matches && openMenu(false));
+document.addEventListener("click", (event) => phone.matches && !event.target.closest(".group-nav") && openMenu(false));
+document.addEventListener("keydown", (event) => { if (event.key === "Escape" && phone.matches && !menuLinks.hidden) { openMenu(false); menu.focus(); } });
+
+let current = location.hash;
+async function route(again = false) {
+  if (again !== true && location.hash === current && view.childElementCount) return;
+  if (dirty() && !confirm("Leave without saving your changes?")) { history.replaceState(null, "", current || "#/"); return; }
+  current = location.hash;
+  dirty = () => false;
+  leave?.(); leave = null;
+  const [tab = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  const here = tab === "activity" ? (rest[0] === "history" ? "history" : "queue") : ["", "review", "series"].includes(tab) ? "library" : tab;
+  menu.classList.toggle("here", tab === "activity");
+  if (phone.matches) openMenu(false); else if (tab === "activity") openMenu(true);
+  for (const link of document.querySelectorAll("nav a"))
+    if (link.dataset.tab === here) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  const asked = current;
+  try {
+    const stop = await (tab === "activity" ? activityScreen(rest[0]) : tab === "series" ? (rest[1] === "glossary" ? glossaryScreen(rest[0]) : seriesScreen(rest[0])) : tab === "settings" ? settingsScreen() : tab === "review" ? reviewScreen(rest[0], Number(rest[1]) || 1) : libraryScreen());
+    if (asked === current) leave = stop; else stop?.();
+    document.title = `${view.querySelector("h1").textContent || rest[0] || "Scantradarr"} - Scantradarr`;
+  } catch (error) {
+    screen("", [], empty("library", error.message, h("a", { href: "#/" }, "Back to the library")));
+  }
+}
+
+addEventListener("hashchange", route);
+addEventListener("beforeunload", (event) => { if (dirty()) event.preventDefault(); });
+const me = await api("/api/me");
+langs = await api("/api/languages");
+if (me.login) document.getElementById("me").append(me.name, h("button.btn", { onclick: attempt(async () => { await api("/logout", "POST"); location.href = "/signed-out"; }) }, "Sign out"));
+for (const name of ["library", "settings"]) document.querySelector(`nav [data-tab=${name}]`).prepend(icon(name));
+menu.prepend(icon("activity"));
+menu.append(icon("next"));
+if (!location.hash) history.replaceState(null, "", "#/"), (current = "#/");
+api("/api/queue").then(showCount).catch(() => {});
+route();

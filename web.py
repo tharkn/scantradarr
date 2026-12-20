@@ -1,0 +1,768 @@
+"""Web app around translate.py: library, queue, page review, glossary.
+
+Settings (environment):
+  SCANTRADARR_LIBRARY, SCANTRADARR_OUT   first values of the two folders in Settings:
+  SCANTRADARR_LIBRARY   folder of series folders with the English CBZ files (read only)
+  SCANTRADARR_OUT       where the translated files go
+  SCANTRADARR_PATTERN   first value of the series folder names in it, "{series} {lang}"
+  SCANTRADARR_LANGUAGE  first value of the language in Settings (fr, the only one for now)
+  SCANTRADARR_DATA      glossaries, cached work, queue
+  OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, PUBLIC_URL   single sign-on
+  OIDC_GROUP      optional: only members of this group may sign in
+  SCANTRADARR_NO_LOGIN=1   no sign-on at all, for trying it out on your own computer
+"""
+
+import hashlib
+import io
+import json
+import os
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import zipfile
+from contextlib import asynccontextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from authlib.integrations.base_client import OAuthError
+from authlib.integrations.starlette_client import OAuth
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from httpx import HTTPError
+from joserfc.errors import JoseError
+from PIL import Image
+from starlette.middleware.sessions import SessionMiddleware
+
+import translate as T
+
+HERE = Path(__file__).resolve().parent
+SETTINGS = T.DATA / "settings.json"  # what was chosen in the app; the environment gives the first values
+saved = T.load_json(SETTINGS, {})
+LIBRARY = Path(saved.get("library") or os.environ.get("SCANTRADARR_LIBRARY", "/library")).resolve()
+OUT = Path(saved.get("out") or os.environ.get("SCANTRADARR_OUT", "/out")).resolve()
+LANGUAGE = saved.get("language") or os.environ.get("SCANTRADARR_LANGUAGE", "fr")
+SERIES_LANGUAGE = saved.get("series_language", {})  # series that don't follow LANGUAGE
+if LANGUAGE not in T.LANGUAGES:
+    sys.exit(f"Unknown language {LANGUAGE}. Supported: {', '.join(T.LANGUAGES)}")
+PATTERN = saved.get("pattern") or os.environ.get("SCANTRADARR_PATTERN", "{series} {lang}")  # folders in OUT
+COMMAND = [sys.executable, str(HERE / "translate.py")]
+SESSION_HOURS = 12
+RETRY_MINUTES = 30  # after the Claude plan's limit was hit
+
+
+def language_of(series):
+    return SERIES_LANGUAGE.get(series, LANGUAGE)
+
+
+# ------------------------------------------------------------------ library
+
+def original(rel):
+    """The library file for a relative path sent by the browser."""
+    path = (LIBRARY / rel).resolve()
+    if not path.is_relative_to(LIBRARY) or path.suffix.lower() != ".cbz" or not path.is_file():
+        raise HTTPException(404, "This file is not in the library any more.")
+    return path
+
+
+def output_folder(series, lang, pattern=None):
+    return (pattern or PATTERN).replace("{lang}", lang.upper()).replace("{series}", series)
+
+
+def translated(rel, lang=None):
+    """Where the translation of a library file goes: same name, in the folder of its series and language."""
+    parts = Path(rel).parts
+    if len(parts) != 2 or ".." in parts or parts[0] == "/" or Path(rel).suffix.lower() != ".cbz":
+        raise HTTPException(404, "Unknown file.")
+    return OUT / output_folder(parts[0], lang or language_of(parts[0])) / parts[1]
+
+
+def translated_folders(pattern=None):
+    """[(series, language, folder)] for what is in OUT; folders that don't fit the pattern are left alone."""
+    pattern = pattern or PATTERN
+    shapes = {lang: re.compile(re.escape(output_folder("\0", lang, pattern)).replace(re.escape("\0"), "(?P<s>[^/]+)", 1)
+                               .replace(re.escape("\0"), "(?P=s)")) for lang in T.LANGUAGES}
+    found = []
+    for folder in OUT.glob("/".join("*" * len(Path(pattern).parts))):
+        if folder.is_dir():
+            for lang, shape in shapes.items():
+                if match := shape.fullmatch(str(folder.relative_to(OUT))):
+                    found.append((match["s"], lang, folder))
+    return found
+
+
+def describe(name):
+    """Label and sort key from a file name: volumes first, then chapters."""
+    stem = Path(name).stem
+    found = re.search(r"\b(Vol|Ch)(?:apter|ume)?\.?\s*(\d+(?:\.\d+)?)(?!.*\b(?:Vol|Ch)\b)", stem, re.I)
+    if not found:
+        return stem, (2, 0, stem)
+    volume, number = found[1].lower() == "vol", float(found[2])
+    return f"{'Vol.' if volume else 'Ch.'} {number:g}", (0 if volume else 1, number, stem)
+
+
+def library():
+    series = {}
+    places = [(path.parent.name, "original", path) for path in LIBRARY.glob("*/*.cbz")]
+    places += [(name, "translated", path) for name, lang, folder in translated_folders() if lang == language_of(name)
+               for path in folder.glob("*.cbz")]
+    for name, side, path in places:
+        rel = f"{name}/{path.name}"
+        item = series.setdefault(name, {}).setdefault(rel, {"path": rel, "original": False, "translated": False})
+        item[side] = True
+        if side == "original":
+            item["size"] = path.stat().st_size
+        elif item["original"]:  # already in the right language in the library, so it was only linked
+            item["linked"] = path.samefile(LIBRARY / rel)
+    out = []
+    for name in sorted(series, key=str.lower):
+        files = sorted(series[name].values(), key=lambda f: describe(f["path"])[1])
+        for f in files:
+            f["label"], key = describe(f["path"])
+            f["volume"] = key[0] == 0
+        out.append({"name": name, "language": language_of(name), "own_language": name in SERIES_LANGUAGE,
+                    "files": [f for f in files if f["original"]],
+                    "orphans": [f for f in files if not f["original"]]})
+    return out
+
+
+def cover(series):
+    """Small version of the first page of the first volume (or chapter), kept in the data folder."""
+    folder = (LIBRARY / series).resolve()
+    if folder.parent != LIBRARY or not folder.is_dir():
+        raise HTTPException(404, "This series is not in the library.")
+    files = sorted(folder.glob("*.cbz"), key=lambda p: describe(p.name)[1])
+    if not files:
+        raise HTTPException(404, "This series has no files.")
+    key = hashlib.sha1(f"{files[0]}{files[0].stat().st_mtime_ns}".encode()).hexdigest()
+    small = T.DATA / "covers" / f"{key}.jpg"
+    if not small.is_file():
+        chapter = T.Chapter(files[0])
+        image = Image.open(io.BytesIO(chapter.zip.read(chapter.names[0]))).convert("RGB")
+        image.thumbnail((480, 900))
+        small.parent.mkdir(parents=True, exist_ok=True)
+        partial = small.with_name(f"{key}.{uuid.uuid4().hex}.part")
+        image.save(partial, "JPEG", quality=85)
+        partial.replace(small)
+    return small
+
+
+# -------------------------------------------------------------------- queue
+
+class Queue:
+    """One translation at a time, in a separate process: it frees the graphics
+    memory when it ends, and can be cancelled. Saved to disk at every change."""
+
+    def __init__(self):
+        self.path = T.DATA / "queue.json"
+        self.lock = threading.RLock()
+        self.wake = threading.Condition(self.lock)
+        self.process = None
+        self.closing = False
+        saved = T.load_json(self.path, {"items": [], "paused": None})
+        self.items, self.paused = saved["items"], saved["paused"]
+        for item in self.items:
+            if item["state"] == "running":  # the app was restarted meanwhile
+                item["state"] = "waiting"
+
+    def start(self):
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        with self.wake:
+            self.closing = True
+            self.kill()
+            self.wake.notify_all()
+        self.thread.join(timeout=15)
+
+    def save(self):
+        T.save_json(self.path, {"items": self.items, "paused": self.paused})
+
+    def view(self):
+        with self.lock:
+            return {"items": [dict(i, label=describe(i["path"])[0], series=Path(i["path"]).parent.name)
+                              for i in self.items], "paused": self.paused}
+
+    def active(self, rel):
+        with self.lock:
+            return next((i for i in self.items if i["path"] == rel and i["state"] in ("waiting", "running")), None)
+
+    def add(self, rels, redo=False):
+        with self.wake:
+            for rel in rels:
+                if self.active(rel):
+                    continue
+                self.items = [i for i in self.items if i["path"] != rel]
+                self.items.append({"id": uuid.uuid4().hex, "path": rel, "state": "waiting", "redo": redo,
+                                   "language": language_of(Path(rel).parent.name),
+                                   "stage": None, "done": 0, "total": 0, "message": "", "log": [], "linked": False,
+                                   "started": None, "finished": None})
+            self.save()
+            self.wake.notify_all()
+
+    def remove(self, key):
+        """Cancel a running or waiting file, or clear a finished one."""
+        with self.wake:
+            item = next((i for i in self.items if i["id"] == key), None)
+            if not item:
+                raise HTTPException(404, "This file is not in the queue any more.")
+            self.items.remove(item)
+            if item["state"] == "running":
+                self.kill()
+            self.save()
+
+    def pause(self, message, minutes=None):
+        self.paused = {"message": message, "until": time.time() + minutes * 60 if minutes else None}
+
+    def resume(self):
+        with self.wake:
+            self.paused = None
+            self.save()
+            self.wake.notify_all()
+
+    def kill(self):
+        if self.process and self.process.poll() is None:
+            try:
+                os.killpg(self.process.pid, signal.SIGTERM)  # claude runs in the same group
+            except ProcessLookupError:
+                pass
+
+    def next(self):
+        """Wait for something to do."""
+        with self.wake:
+            while not self.closing:
+                wait = None
+                if self.paused and self.paused["until"]:
+                    wait = self.paused["until"] - time.time()
+                    if wait <= 0:
+                        self.paused = None
+                        self.save()
+                item = None if self.paused else next((i for i in self.items if i["state"] == "waiting"), None)
+                if item:
+                    return item
+                self.wake.wait(wait)
+
+    def run(self):
+        while item := self.next():
+            try:
+                self.translate(item)
+            except Exception as error:  # keep the queue alive whatever happens to one file
+                with self.lock:
+                    item.update(state="failed", message=str(error), finished=time.time())
+                    self.save()
+
+    def translate(self, item):
+        source, target = LIBRARY / item["path"], translated(item["path"], item["language"])
+        if not OUT.is_dir():  # a disk that is not mounted, for example
+            raise RuntimeError(f"The translated folder {OUT} does not exist. Check it in Settings.")
+        if not source.is_file():
+            raise RuntimeError("This file is not in the library any more.")
+        command = COMMAND + [str(source), "-o", str(target), f"--series={source.parent.name}",
+                             "--lang", item["language"]] + (["--redo"] if item["redo"] else [])
+        with self.lock:
+            if item not in self.items or self.closing:
+                return
+            item.update(state="running", stage="read", done=0, total=0, message="", log=[], started=time.time())
+            self.process = process = subprocess.Popen(
+                command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                env={**os.environ, "SCANTRADARR_PROGRESS": "1", "PYTHONUNBUFFERED": "1"}, start_new_session=True)
+            self.save()
+        for line in process.stdout:
+            line = line.rstrip()
+            with self.lock:
+                if line.startswith("@@"):
+                    item.update(json.loads(line[2:]))
+                elif line:
+                    item["log"] = (item["log"] + [line])[-200:]
+        code = process.wait()
+        with self.lock:
+            self.process = None
+            if self.closing:
+                item["state"] = "waiting"
+            elif item not in self.items:
+                return  # cancelled
+            else:
+                last = item["log"][-1] if item["log"] else f"Stopped with code {code}."
+                if code == 0:
+                    item.update(state="done", redo=False, finished=time.time())
+                elif code == T.PLAN_LIMIT:
+                    item.update(state="waiting", redo=False)  # what is done is kept
+                    self.pause(last, RETRY_MINUTES)
+                else:
+                    item.update(state="failed", message=last, finished=time.time())
+                    if last.startswith("Claude Code:"):  # every other file would fail too
+                        self.pause(last)
+            self.save()
+
+
+# ------------------------------------------------------------------- review
+
+redrawing = threading.Lock()
+
+
+def review(rel):
+    chapter, series = T.Chapter(original(rel)), Path(rel).parent.name
+    lang = language_of(series)
+    analysis, translation = chapter.analysis, chapter.translation(lang)
+    if not analysis or not translation:
+        raise HTTPException(404, "This file has not been translated yet.")
+    glossary = T.Glossary(series, lang)
+    odd = {key: f"The glossary says {en} = {text}" for key, en, text, _ in glossary.check(translation)}
+    return {"path": rel, "label": describe(rel)[0], "series": series, "language": lang,
+            "version": int(translated(rel).stat().st_mtime) if translated(rel).is_file() else 0,
+            "pages": [{"name": name, "lines": [
+                {"id": b["id"], "box": b["box"], "en": b["text"], "warning": odd.get(b["id"]),
+                 "text": translation.get(b["id"], {}).get("text", ""),
+                 "skip": translation.get(b["id"], {}).get("skip", True)} for b in analysis.get(name, [])]}
+                for name in chapter.names]}
+
+
+def correct(rel, page, lines):
+    """Save corrected lines of one page and letter that page again."""
+    chapter, lang = T.Chapter(original(rel)), language_of(Path(rel).parent.name)
+    if queue.active(rel):
+        raise HTTPException(409, "This file is in the queue. Correct it once it is done.")
+    with redrawing:
+        known = {b["id"]: b for b in chapter.analysis.get(page, [])}
+        if not lines or any(key not in known for key in lines):
+            raise HTTPException(404, "This line does not exist any more. Reload the page.")
+        translation = chapter.translation(lang)
+        before = json.loads(json.dumps(translation))
+        for key, line in lines.items():
+            text = str(line.get("text", "")).strip()
+            translation[key] = {"en": known[key]["text"], "text": text, "skip": bool(line.get("skip")) or not text}
+        T.save_json(chapter.translation_path(lang), translation)
+        env = {**os.environ}
+        if queue.process:
+            env["SCANTRADARR_CPU"] = "1"  # leave the graphics memory to the translation that is running
+        try:
+            run = subprocess.run(COMMAND + [str(chapter.path), "-o", str(translated(rel)), "--lang", lang, "--pages", page],
+                                 capture_output=True, text=True, env=env, timeout=300)
+            problem = None if run.returncode == 0 else (run.stderr.strip().splitlines() or ["no details"])[-1]
+        except subprocess.TimeoutExpired:
+            problem = "it took more than 5 minutes"
+        if problem:
+            T.save_json(chapter.translation_path(lang), before)
+            raise HTTPException(500, f"The page could not be redrawn, so nothing was changed: {problem}")
+
+
+# ----------------------------------------------------------------- settings
+
+def link_problem():
+    """Try a real hardlink: two mounts of one disk look the same but refuse it."""
+    sample = next(LIBRARY.glob("*/*.cbz"), None)
+    if not sample or not OUT.is_dir():
+        return None
+    probe = OUT / f".link-test-{uuid.uuid4().hex}"
+    try:
+        os.link(sample, probe)
+        probe.unlink()
+    except OSError as error:
+        return ("Files that are already translated can't be hardlinked between these folders "
+                f"({error.strerror}). Put both on the same disk, under one mounted folder.")
+
+
+def settings():
+    return {"library": str(LIBRARY), "out": str(OUT), "library_missing": not LIBRARY.is_dir(),
+            "out_missing": not OUT.is_dir(), "warning": link_problem(),
+            "language": LANGUAGE, "pattern": PATTERN}
+
+
+def save_settings():
+    T.save_json(SETTINGS, {"library": str(LIBRARY), "out": str(OUT), "language": LANGUAGE, "pattern": PATTERN, "series_language": SERIES_LANGUAGE})
+
+
+def known_language(code):
+    if code not in T.LANGUAGES:
+        raise HTTPException(422, f"Only {', '.join(l['name'] for l in T.LANGUAGES.values())} is supported for now.")
+    return code
+
+
+def check_pattern(text):
+    parts = text.strip().split("/")
+    if "{series}" not in text or "{lang}" not in text:
+        raise HTTPException(422, "Series folder names: use both {series} and {lang}, so that languages never mix.")
+    if any(not p.strip() or p != p.strip() or p.startswith(".") for p in parts) or re.search(r'[\\:*?"<>|\0]', text):
+        raise HTTPException(422, 'Series folder names: no empty or hidden folders, and none of \\ : * ? " < > |')
+    return text.strip()
+
+
+def rename_folders(pattern):
+    """Bring what is already translated to the new names, or change nothing at all."""
+    moves = [(folder, OUT / output_folder(series, lang, pattern)) for series, lang, folder in translated_folders()]
+    moves = [(old, new) for old, new in moves if old != new]
+    for _, new in moves:
+        if new.exists():
+            raise HTTPException(409, f"Series folder names: {new} already exists. Move it away or choose other names.")
+    done = []
+    try:
+        for old, new in moves:
+            new.parent.mkdir(parents=True, exist_ok=True)
+            old.rename(new)
+            done.append((old, new))
+    except OSError as error:
+        for old, new in reversed(done):
+            old.parent.mkdir(parents=True, exist_ok=True)
+            new.rename(old)
+        raise HTTPException(422, f"Series folder names: {old.name} could not be renamed ({error.strerror}). Nothing was changed.")
+    finally:
+        for folder in {p for pair in moves for path in pair for p in path.parents if p != OUT and p.is_relative_to(OUT)}:
+            try:
+                folder.rmdir()  # only works when nothing is left in it
+            except OSError:
+                pass
+
+
+def change_folders(library_path, out_path, pattern):
+    global LIBRARY, OUT, PATTERN
+    pattern = check_pattern(pattern)
+
+    def check(text, name):
+        if not text.strip().startswith("/"):
+            raise HTTPException(422, f"{name}: give the full path, starting with /.")
+        return Path(text.strip()).resolve()
+
+    new, out, data = check(library_path, "Library folder"), check(out_path, "Translated folder"), T.DATA.resolve()
+    if not new.is_dir() or not os.access(new, os.R_OK | os.X_OK):
+        raise HTTPException(422, f"Library folder: {new} does not exist or can't be read.")
+    if new.is_relative_to(out) or out.is_relative_to(new):
+        raise HTTPException(422, "The two folders must be separate, not one inside the other.")
+    if any(p.is_relative_to(data) or data.is_relative_to(p) for p in (new, out)):
+        raise HTTPException(422, f"{data} is where the app keeps its own data. Choose another folder.")
+    if (new, out, pattern) == (LIBRARY, OUT, PATTERN) and out.is_dir():
+        return
+    with queue.lock:
+        if any(i["state"] in ("waiting", "running") for i in queue.items) or redrawing.locked():
+            raise HTTPException(409, "Folders can only be changed while the queue is empty.")
+        try:
+            out.mkdir(exist_ok=True)  # only the last part: a wrong path should not create a whole tree
+        except OSError as error:
+            raise HTTPException(422, f"Translated folder: {out} can't be created ({error.strerror}).")
+        if not os.access(out, os.W_OK | os.X_OK):
+            raise HTTPException(422, f"Translated folder: the app may not write in {out}.")
+        if out == OUT and pattern != PATTERN:
+            rename_folders(pattern)
+        LIBRARY, OUT, PATTERN = new, out, pattern
+        save_settings()
+
+
+def folders(text):
+    """Folders inside a folder; an unknown one falls back to the nearest that exists."""
+    path = Path(text if text.startswith("/") else "/").resolve()
+    while not path.is_dir():
+        path = path.parent
+    try:
+        inside = sorted((p.name for p in path.iterdir() if not p.name.startswith(".") and p.is_dir()), key=str.lower)
+    except PermissionError:
+        raise HTTPException(403, f"The app may not look inside {path}.")
+    return {"path": str(path), "parent": None if path == path.parent else str(path.parent), "folders": inside}
+
+
+# ------------------------------------------------------------------ sign-on
+
+NO_LOGIN = os.environ.get("SCANTRADARR_NO_LOGIN") == "1"
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+GROUP = os.environ.get("OIDC_GROUP", "")
+OPEN = {"/healthz", "/login", "/auth/callback", "/signed-out"}
+oauth = OAuth()
+if not NO_LOGIN:
+    absent = [k for k in ("OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL") if not os.environ.get(k)]
+    if absent:
+        sys.exit(f"Missing settings for the sign-on: {', '.join(absent)} (or SCANTRADARR_NO_LOGIN=1 to run without one)")
+    oauth.register(
+        "sso", client_id=os.environ["OIDC_CLIENT_ID"], client_secret=os.environ["OIDC_CLIENT_SECRET"],
+        server_metadata_url=os.environ["OIDC_ISSUER"].rstrip("/") + "/.well-known/openid-configuration",
+        client_kwargs={"scope": "openid profile groups", "code_challenge_method": "S256",
+                       "token_endpoint_auth_method": "client_secret_basic"})
+
+
+def session_key():
+    path = T.DATA / "session_key"
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(secrets.token_urlsafe(48))
+    return path.read_text()
+
+
+def message_page(title, text, button, status=200):
+    return HTMLResponse(f"""<!doctype html><html lang="en"><meta charset="utf-8"><title>{title}</title>
+<meta name="viewport" content="width=device-width"><link rel="stylesheet" href="/login.css">
+<main><h1>{title}</h1><p>{text}</p><a href="/login">{button}</a></main></html>""", status)
+
+
+# ---------------------------------------------------------------------- app
+
+queue = Queue()
+
+
+@asynccontextmanager
+async def lifespan(_):
+    try:
+        OUT.mkdir(exist_ok=True)
+    except OSError:
+        pass  # Settings shows it as missing
+    queue.start()
+    yield
+    queue.stop()
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def guard(request: Request, call_next):
+    path = request.url.path
+    if request.method not in ("GET", "HEAD"):
+        origin = request.headers.get("origin")
+        if origin and urlsplit(origin).netloc != (urlsplit(PUBLIC_URL).netloc or request.headers.get("host")):
+            return JSONResponse({"detail": "Request from another site refused."}, 403)
+    user = {"name": ""} if NO_LOGIN else request.session.get("user")
+    if user and not NO_LOGIN and user["until"] < time.time():
+        request.session.clear()
+        user = None
+    if not user and path not in OPEN and path != "/login.css" and not path.startswith("/fonts/"):
+        if path.startswith("/api/"):
+            return JSONResponse({"detail": "Your session has ended. Sign in again."}, 401)
+        return RedirectResponse("/login")
+    request.state.user = user
+    response = await call_next(request)
+    response.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "same-origin"
+    if path.startswith("/api/") or path in OPEN:
+        response.headers.setdefault("Cache-Control", "no-store")
+    else:
+        response.headers.setdefault("Cache-Control", "no-cache")
+    return response
+
+
+app.add_middleware(SessionMiddleware, secret_key=session_key(), session_cookie="scantradarr_session",
+                   max_age=SESSION_HOURS * 3600, same_site="lax", https_only=PUBLIC_URL.startswith("https://"))
+
+
+@app.exception_handler(T.Stop)
+async def stopped(_, problem):
+    return JSONResponse({"detail": str(problem)}, 422)
+
+
+@app.get("/healthz")
+def healthz():
+    if not queue.thread.is_alive():
+        raise HTTPException(503, "The queue has stopped.")
+    return {"ok": True}
+
+
+@app.get("/login")
+async def login(request: Request):
+    if NO_LOGIN:
+        return RedirectResponse("/")
+    try:
+        return await oauth.sso.authorize_redirect(request, PUBLIC_URL + "/auth/callback")
+    except (HTTPError, OAuthError) as error:
+        print(f"sign-on unreachable: {error!r}", flush=True)
+        return message_page("The sign-on service is not answering", "Try again in a minute.", "Try again", 503)
+
+
+@app.get("/auth/callback")
+async def callback(request: Request):
+    if NO_LOGIN:
+        return RedirectResponse("/")
+    try:
+        token = await oauth.sso.authorize_access_token(request)
+        person = await oauth.sso.userinfo(token=token)  # some providers give the groups only here
+    except (HTTPError, OAuthError, JoseError) as error:
+        print(f"sign-in failed: {error!r}", flush=True)
+        return message_page("You are not signed in", "The sign-in was cancelled or took too long.", "Try again", 401)
+    if person.get("sub") != token.get("userinfo", {}).get("sub"):
+        return message_page("You are not signed in", "The sign-on service gave conflicting answers.", "Try again", 401)
+    if GROUP and GROUP not in (person.get("groups") or []):
+        return message_page("You don't have access", f"This app is for members of the group {GROUP}.",
+                            "Use another account", 403)
+    request.session.clear()
+    request.session["user"] = {"name": person.get("name") or person.get("preferred_username") or person["sub"],
+                               "until": time.time() + SESSION_HOURS * 3600}
+    return RedirectResponse("/")
+
+
+@app.post("/logout")
+def logout(request: Request):
+    request.session.clear()
+    return {"ok": True}
+
+
+@app.get("/signed-out")
+def signed_out():
+    return message_page("You are signed out", "You may still be signed in to the other apps.", "Sign in")
+
+
+@app.get("/api/me")
+def me(request: Request):
+    return {"name": request.state.user["name"], "login": not NO_LOGIN}
+
+
+@app.get("/api/settings")
+def get_settings():
+    return settings()
+
+
+@app.put("/api/settings")
+def put_settings(library: str = Body(), out: str = Body(), language: str = Body(), pattern: str = Body()):
+    global LANGUAGE
+    known_language(language)
+    change_folders(library, out, pattern)
+    LANGUAGE = language
+    save_settings()
+    return settings()
+
+
+@app.get("/api/languages")
+def get_languages():
+    return {"default": LANGUAGE, "languages": {code: {"name": l["name"], "forms": l["forms"]} for code, l in T.LANGUAGES.items()}}
+
+
+@app.put("/api/series")
+def put_series(series: str = Body(), language: str | None = Body()):
+    """The language of one series; null follows the setting again."""
+    check_series(series)
+    if language is None:
+        SERIES_LANGUAGE.pop(series, None)
+    else:
+        SERIES_LANGUAGE[series] = known_language(language)
+    save_settings()
+    return {"language": language_of(series), "own_language": series in SERIES_LANGUAGE}
+
+
+@app.get("/api/folders")
+def get_folders(path: str = "/"):
+    return folders(path)
+
+
+@app.get("/api/library")
+def get_library():
+    return library()
+
+
+@app.get("/api/cover")
+def get_cover(series: str):
+    try:
+        return FileResponse(cover(series), headers={"Cache-Control": "private, max-age=3600"})
+    except (OSError, zipfile.BadZipFile):
+        raise HTTPException(404, "The cover could not be read.")
+
+
+@app.delete("/api/translated")
+def delete_orphan(path: str):
+    """Only for files whose English version is gone (merged into a volume, for example)."""
+    target = translated(path)
+    if (LIBRARY / path).exists():
+        raise HTTPException(409, "The English version still exists.")
+    if not target.is_file():
+        raise HTTPException(404, "This file is already gone.")
+    target.unlink()
+    return {"ok": True}
+
+
+@app.get("/api/queue")
+def get_queue():
+    return queue.view()
+
+
+@app.post("/api/queue")
+def add_to_queue(paths: list[str] = Body(embed=True), redo: bool = Body(False, embed=True)):
+    for path in paths:
+        original(path)
+    queue.add(paths, redo)
+    return queue.view()
+
+
+@app.post("/api/queue/resume")
+def resume():
+    queue.resume()
+    return queue.view()
+
+
+@app.delete("/api/queue/{key}")
+def remove_from_queue(key: str):
+    queue.remove(key)
+    return queue.view()
+
+
+@app.get("/api/review")
+def get_review(path: str):
+    return review(path)
+
+
+@app.put("/api/review")
+def put_review(path: str = Body(), page: str = Body(), lines: dict[str, dict] = Body()):
+    correct(path, page, lines)
+    return review(path)
+
+
+@app.get("/api/page")
+def get_page(path: str, name: str, side: str):
+    file = original(path) if side == "original" else translated(path)
+    kind = {".png": "image/png", ".webp": "image/webp", ".avif": "image/avif"}.get(Path(name).suffix.lower(), "image/jpeg")
+    try:
+        with zipfile.ZipFile(file) as z:
+            if Path(name).suffix.lower() not in T.IMAGES:
+                raise KeyError(name)
+            data = z.read(name)
+    except (KeyError, FileNotFoundError):
+        raise HTTPException(404, "This page does not exist.")
+    return Response(data, media_type=kind, headers={"Cache-Control": "private, max-age=86400"})
+
+
+@app.get("/api/download")
+def download(path: str):
+    if not translated(path).is_file():
+        raise HTTPException(404, "This file has not been translated yet.")
+    return FileResponse(translated(path), filename=f"{Path(path).stem} [{language_of(Path(path).parent.name).upper()}].cbz")
+
+
+def check_series(series):
+    if series in ("", ".", "..") or Path(series).name != series or not any(
+            folder.is_dir() for folder in (LIBRARY / series, OUT / output_folder(series, language_of(series)))):
+        raise HTTPException(404, "This series is not in the library any more.")
+
+
+def glossary(series):
+    """One per series folder and language; it exists, empty, before the first translation."""
+    check_series(series)
+    return T.Glossary(series, language_of(series))
+
+
+@app.get("/api/glossary")
+def get_glossary(series: str):
+    book = glossary(series)
+    return {**book.data, "language": book.lang}
+
+
+@app.patch("/api/glossary")
+def patch_glossary(series: str, terms: dict[str, str | None] = Body({}), address: dict[str, str | None] = Body({}),
+                   notes: list[str] | None = Body(None)):
+    """Only what changed (null deletes), so a running translation can add terms meanwhile."""
+    book = glossary(series)
+    forms = T.LANGUAGES[book.lang]["forms"]
+    if any(v is not None and v not in forms for v in address.values()):
+        raise HTTPException(422, f"Choose {' or '.join(forms)}.")
+    with book.editing() as data:
+        for field, changes in (("terms", terms), ("address", address)):
+            for key, value in changes.items():
+                key, value = key.strip(), value and value.strip()
+                if value and key:
+                    data[field][key] = value
+                else:
+                    data[field].pop(key, None)
+        if notes is not None:
+            data["notes"] = [n.strip() for n in notes if n.strip()]
+    return {**book.data, "language": book.lang}
+
+
+app.mount("/", StaticFiles(directory=HERE / "static", html=True))

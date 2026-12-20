@@ -1,0 +1,45 @@
+# Scantradarr: rules for AI agents
+
+Read `README.md` first: what the app does, its settings, how to run it. This project is written by AI agents from the
+owner's requests, so this file is the memory between sessions. Update it when a rule changes.
+
+## Commands
+
+    .venv/bin/python get_models.py               # once after cloning
+    .venv/bin/python -m pytest tests -q          # a few seconds, no Claude call, no model needed
+    .venv/bin/python translate.py FILE.cbz -o OUT --lang fr --series "Name"     # real translation: uses the owner's plan
+
+`README.md` shows how to run the web app locally. Check every screen you change in a real browser, at desktop and phone
+width (390 px), with no error in the console.
+
+## How it fits together
+
+- `web.py` runs `translate.py` as a separate process, one file at a time. It reads progress from lines starting with
+  `@@` followed by JSON; exit code 75 means the Claude plan limit is reached.
+- The queue lives in the web process: one uvicorn worker only.
+- Data folder: `work/<file>/analysis.json` (the reading, shared by all languages), `work/<file>/translation.<lang>.json`,
+  `glossary/<lang>/<series>.json`, `settings.json`, the queue, `session_key`.
+- Translations go to `<translated folder>/<pattern>/<same file name>`; the default pattern is `{series} {lang}`.
+- The language of a series is its own choice if it has one, otherwise the one in Settings. `language_of()` is the only
+  place that decides it.
+
+## Rules
+
+- Never write to the library. Never overwrite or delete a translated file without an explicit action of the user.
+- A file already in the target language is hardlinked, not translated.
+- Don't add a language unless the owner asks. Never write "French" in the code or the screens: take the name, the forms
+  of address and the code from `languages.py`.
+- Changing a format in the data folder needs a conversion of what exists: translations cost the owner plan usage.
+- Every path and series name that comes from the browser is checked to stay inside its folder.
+- Every route needs a session except those in `OPEN`. The page policy is `default-src 'self'`: no inline script or
+  style, nothing loaded from another site.
+- No build step and no JavaScript framework. Add a dependency only when there is no reasonable way without it.
+- Versions are pinned. `onnxruntime-gpu` stays at 1.26.0: later versions need an NVIDIA driver 580 or newer.
+- Texts of the app: plain English, short, saying what to do next. Same for comments, and only where the code can't say it.
+- New behaviour comes with a test. Tests never call Claude or the network.
+
+## Git
+
+- Never commit models, manga pages or text, glossaries, or secrets (`.gitignore` covers the usual places).
+- No `Co-Authored-By` or other attribution lines in commits.
+- Commit or push only when the owner asks. A push to `main` publishes a new `latest` image.
