@@ -35,6 +35,7 @@ everything else stays on your machine.
 | `languages.py` | the languages |
 | `db.py` | the database: SQLite or PostgreSQL |
 | `config.py` | reads and writes `config.yaml` |
+| `metrics.py` | metrics for Prometheus |
 | `model_files.py` | the models: names, checksums, download |
 | `AGENTS.md` | rules for AI agents that edit this project |
 
@@ -91,6 +92,7 @@ Logins, keys and the places of things are environment variables:
 | `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | from your OIDC provider |
 | `PUBLIC_URL` | address of the app, e.g. `https://scantradarr.example.com` |
 | `OIDC_GROUP` | only this group may sign in, e.g. `admins`; leave out for everyone with an account |
+| `SCANTRADARR_METRICS_PORT` | optional: serves metrics on this port, see Metrics |
 | `CLAUDE_CODE_OAUTH_TOKEN` | from `claude setup-token` |
 | `CLAUDE_MODEL` | default `sonnet` |
 
@@ -134,6 +136,23 @@ To back up the app, copy the data folder while the app is stopped, plus the Post
 
 They are not in the image. The app downloads them into `models/` of the data folder the first time it needs them (about
 320 MB), from public files that need no account, and refuses any file whose checksum is not the one in `model_files.py`.
+
+## Metrics
+
+With `SCANTRADARR_METRICS_PORT=9100`, for example, the app answers Prometheus at `/metrics` on that port. It is off by default
+and has no login: let only your monitoring reach it. The app's own port never shows metrics. All names start with `scantradarr_`:
+
+| Metric | Meaning |
+| --- | --- |
+| `library_files`, `library_translated_files` | files in the library, and those with a translation, per language (counted every 5 minutes) |
+| `queue_files`, `queue_paused`, `running_seconds` | files waiting, running and failed; paused by the Claude plan limit or by an error; age of the current file |
+| `files_total`, `pages_total` | files finished (`translated`, `linked`, `failed`) and pages translated |
+| `stage_seconds_total` | time spent in each stage: `download`, `read`, `translate`, `letter` |
+| `claude_requests_total`, `claude_tokens_total` | requests to Claude by result, and tokens by kind |
+| `model_loads_total` | models loaded on the `graphics_card` or the `cpu` |
+| `database_up`, `process_start_time_seconds` | whether the database answers, and when the app started |
+
+Names of series and files are never in the metrics.
 
 ## Login
 

@@ -8,9 +8,13 @@ import io
 import json
 import os
 import shutil
+import socket
+import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,6 +34,7 @@ FAKE = '''
 import json, os, sys, time, zipfile
 source, target = sys.argv[1], sys.argv[3]
 print("@@" + json.dumps({"stage": "read", "done": 1, "total": 2}), flush=True)
+print("@@" + json.dumps({"count": ["claude_tokens_total", 5, {"kind": "output"}]}), flush=True)
 if "slow" in source: time.sleep(60)
 if "limit" in source and not os.path.exists(source + ".ok"):
     open(source + ".ok", "w").close(); print("Claude plan limit: You've hit your limit"); sys.exit(75)
@@ -39,6 +44,8 @@ if "--pages" in sys.argv and os.path.exists(os.path.join(os.environ["SCANTRADARR
     print("no drawing", file=sys.stderr); sys.exit(1)
 os.makedirs(os.path.dirname(target), exist_ok=True)
 open(target, "wb").write(open(source, "rb").read())
+print("@@" + json.dumps({"stage": "letter", "done": 2, "total": 2}), flush=True)
+if "linked" in source: print('@@{"linked": true}')
 print("Done")
 '''
 
@@ -117,11 +124,11 @@ def load(tmp_path, monkeypatch):
                 run(f"DROP TABLE IF EXISTS {table}")
 
     def go(**settings):
-        for key in ("SCANTRADARR_NO_LOGIN", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL", "OIDC_GROUP"):
+        for key in ("SCANTRADARR_NO_LOGIN", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL", "OIDC_GROUP", "SCANTRADARR_METRICS_PORT", "SCANTRADARR_PROGRESS"):
             monkeypatch.delenv(key, raising=False)
         for key, value in {"SCANTRADARR_DATA": tmp_path / "data", "SCANTRADARR_LIBRARY": tmp_path / "lib", "SCANTRADARR_OUT": tmp_path / "out", **settings}.items():
             monkeypatch.setenv(key, str(value))
-        for name in ("translate", "web"):
+        for name in ("translate", "web", "metrics"):
             sys.modules.pop(name, None)
         web = importlib.import_module("web")
         (tmp_path / "fake.py").write_text(FAKE)
@@ -601,6 +608,68 @@ def test_languages_have_their_own_folder(load, tmp_path, monkeypatch):
             until(lambda: state(c, rel) == "done")
             assert c.get("/api/library").json()[0]["files"][0]["translated"]
         assert all(files(tmp_path / f"out_{lang}") == ["A/A - Vol. 03.cbz"] for lang in ("fr", "xx"))
+
+
+# ----------------------------------------------------------------- metrics
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def scrape(port):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as reply:
+        lines = reply.read().decode().splitlines()
+    return {k.removeprefix("scantradarr_"): float(v) for k, v in (l.rsplit(" ", 1) for l in lines if not l.startswith("#"))}
+
+
+def test_metrics(load, tmp_path, monkeypatch):
+    port = free_port()
+    for name in ("linked", "broken", "limit"):
+        cbz(tmp_path / f"lib/A/{name}.cbz")
+    web = load(SCANTRADARR_NO_LOGIN="1", SCANTRADARR_METRICS_PORT=port)
+    with TestClient(web.app) as c:
+        before = scrape(port)
+        assert before['files_total{language="fr",result="failed"}'] == 0 and before['library_files{language="fr"}'] == 6
+        assert before["database_up"] == 1 and before['library_translated_files{language="fr"}'] == 0
+        c.post("/api/queue", json={"paths": [f"A/{n}.cbz" for n in ("A - Vol. 03", "linked", "broken", "limit")]})
+        until(lambda: c.get("/api/queue").json()["paused"])
+        web.library_count["until"] = 0
+        now = scrape(port)
+        assert [now[f'files_total{{language="fr",result="{r}"}}'] for r in ("translated", "linked", "failed")] == [1, 1, 1]
+        assert now['pages_total{language="fr"}'] == 2 and now['claude_tokens_total{kind="output"}'] == 20
+        assert now['queue_paused{reason="plan_limit"}'] == 1 and now['queue_paused{reason="error"}'] == 0
+        assert now['queue_files{state="waiting"}'] == 1 and now['queue_files{state="failed"}'] == 1 and now["running_seconds"] == 0
+        assert now['stage_seconds_total{stage="read"}'] > 0 and now['library_translated_files{language="fr"}'] == 2
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics") as reply:
+            assert b"Vol. 03" not in reply.read(), "no names"
+        assert c.get("/metrics").status_code == 404, "never on the app's own port"
+        monkeypatch.setattr(web.T.DB, "reading", lambda: (_ for _ in ()).throw(db.Unavailable("away")))
+        assert scrape(port)["database_up"] == 0
+        with pytest.raises(urllib.error.HTTPError):
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/")
+    with pytest.raises(urllib.error.URLError):
+        scrape(port)
+
+
+def test_metrics_are_off_by_default(load, sso):
+    assert sso.get("/metrics").headers["location"] == "/login"
+    with pytest.raises(SystemExit, match="port number"):
+        load(SCANTRADARR_NO_LOGIN="1", SCANTRADARR_METRICS_PORT="x")
+
+
+def test_claude_is_counted(load, monkeypatch, capsys):
+    T = load(SCANTRADARR_NO_LOGIN="1", SCANTRADARR_PROGRESS="1").T
+    reply = {"structured_output": {"a": 1}, "usage": {"input_tokens": 3, "output_tokens": 7, "cache_read_input_tokens": None}}
+    monkeypatch.setattr(T.subprocess, "run", lambda *_, **__: subprocess.CompletedProcess([], 0, json.dumps(reply), ""))
+    assert T.claude("s", "p", {}, "m", ".") == {"a": 1}
+    reply.update(is_error=True, result="You've hit your limit")
+    with pytest.raises(T.PlanLimit):
+        T.claude("s", "p", {}, "m", ".")
+    sent = [json.loads(line[2:])["count"] for line in capsys.readouterr().out.splitlines() if line.startswith("@@")]
+    assert ["claude_tokens_total", 7, {"kind": "output"}] in sent
+    assert [s[2]["result"] for s in sent if s[0] == "claude_requests_total"] == ["ok", "plan_limit"]
 
 
 # ------------------------------------------------------------------ models

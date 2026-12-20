@@ -49,6 +49,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 import config
 import db
+import metrics
 import model_files
 from languages import ENGLISH, LANGUAGES
 
@@ -94,7 +95,9 @@ def session(name):
     if has_cuda():
         providers.insert(0, ("CUDAExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"}))
     net = ort.InferenceSession(model_path(name), options, providers=providers)
-    print(f"  {name}: {'graphics card' if net.get_providers()[0].startswith('CUDA') else 'CPU'}", flush=True)
+    card = net.get_providers()[0].startswith("CUDA")
+    print(f"  {name}: {'graphics card' if card else 'CPU'}", flush=True)
+    metrics.report("model_loads_total", device="graphics_card" if card else "cpu")
     return net
 
 
@@ -359,7 +362,21 @@ def claude_problem(message):
     return Stop(f"Claude Code: {message}")
 
 
-def claude(system, prompt, schema, model, folder, tools=""):
+def claude(*request, **options):
+    """Ask Claude, and count it."""
+    result = "error"
+    try:
+        answer = ask_claude(*request, **options)
+        result = "ok"
+        return answer
+    except PlanLimit:
+        result = "plan_limit"
+        raise
+    finally:
+        metrics.report("claude_requests_total", result=result)
+
+
+def ask_claude(system, prompt, schema, model, folder, tools=""):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE", "OIDC_", "SCANTRADARR_"))
            or k == "CLAUDE_CODE_OAUTH_TOKEN"}  # how the container signs in
     command = ["claude", "-p", "--model", model, "--system-prompt", system, "--tools", tools,
@@ -371,6 +388,10 @@ def claude(system, prompt, schema, model, folder, tools=""):
         reply = json.loads(run.stdout)
     except json.JSONDecodeError:
         raise claude_problem((run.stderr or run.stdout)[-800:].strip() or f"exit code {run.returncode}")
+    usage = reply.get("usage") or {}
+    for kind, field in (("input", "input_tokens"), ("output", "output_tokens"), ("cache_read", "cache_read_input_tokens"),
+                        ("cache_write", "cache_creation_input_tokens")):
+        metrics.report("claude_tokens_total", usage.get(field) or 0, kind=kind)
     if run.returncode or reply.get("is_error"):
         raise claude_problem(str(reply.get("result") or run.stderr[-800:]).strip())
     return reply.get("structured_output") or json.loads(reply["result"])

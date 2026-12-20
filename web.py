@@ -7,6 +7,7 @@ Environment:
   SCANTRADARR_CONFIG    another place for config.yaml
   SCANTRADARR_LIBRARY, SCANTRADARR_OUT, SCANTRADARR_LANGUAGE, SCANTRADARR_MODELS_URL
                         values for the settings that config.yaml doesn't have, so for the first start
+  SCANTRADARR_METRICS_PORT   optional: metrics for Prometheus on this port, without login (see metrics.py)
   OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, PUBLIC_URL   single sign-on
   OIDC_GROUP      optional: only members of this group may sign in
   SCANTRADARR_NO_LOGIN=1   no sign-on at all, for trying it out on your own computer
@@ -42,6 +43,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 import config
 import db
+import metrics
 import translate as T
 
 HERE = Path(__file__).resolve().parent
@@ -287,6 +289,7 @@ class Queue:
             except Exception as error:  # keep the queue alive whatever happens to one file
                 with self.lock:
                     item.update(state="failed", message=str(error), finished=time.time())
+                    metrics.count("files_total", language=item["language"], result="failed")
                     self.save()
 
     def translate(self, item):
@@ -308,16 +311,25 @@ class Queue:
                 command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                 env={**os.environ, "SCANTRADARR_PROGRESS": "1", "PYTHONUNBUFFERED": "1"}, start_new_session=True)
             self.save()
+        since = time.monotonic()
         for line in process.stdout:
             line = line.rstrip()
             with self.lock:
                 if line.startswith("@@"):
-                    item.update(json.loads(line[2:]))
+                    news = json.loads(line[2:])
+                    if "count" in news:
+                        name, value, labels = news["count"]
+                        metrics.count(name, value, **labels)
+                        continue
+                    if news.get("stage", item["stage"]) != item["stage"]:
+                        since = self.spent(item, since)
+                    item.update(news)
                 elif line:
                     item["log"] = (item["log"] + [line])[-200:]
         code = process.wait()
         with self.lock:
             self.process = None
+            self.spent(item, since)
             if self.closing:
                 item["state"] = "waiting"
             elif item not in self.items:
@@ -326,14 +338,67 @@ class Queue:
                 last = item["log"][-1] if item["log"] else f"Stopped with code {code}."
                 if code == 0:
                     item.update(state="done", redo=False, finished=time.time())
+                    metrics.count("files_total", language=item["language"], result="linked" if item["linked"] else "translated")
+                    if not item["linked"] and item["stage"] == "letter":  # the only stage that always counts all pages
+                        metrics.count("pages_total", item["total"], language=item["language"])
                 elif code == T.PLAN_LIMIT:
                     item.update(state="waiting", redo=False)  # what is done is kept
                     self.pause(last, RETRY_MINUTES)
                 else:
                     item.update(state="failed", message=last, finished=time.time())
+                    metrics.count("files_total", language=item["language"], result="failed")
                     if last.startswith("Claude Code:"):  # every other file would fail too
                         self.pause(last)
             self.save()
+
+    def spent(self, item, since):
+        now = time.monotonic()
+        metrics.count("stage_seconds_total", now - since, stage=item["stage"])
+        return now
+
+
+# ------------------------------------------------------------------ metrics
+
+METRICS_PORT = os.environ.get("SCANTRADARR_METRICS_PORT", "")
+if METRICS_PORT and not (METRICS_PORT.isdecimal() and 0 < int(METRICS_PORT) < 65536):
+    sys.exit("SCANTRADARR_METRICS_PORT must be a port number.")
+LIBRARY_SECONDS = 300  # how long the count of the library is kept: it reads the disk
+library_count = {"until": 0, "gauges": []}
+
+
+def library_gauges():
+    if time.monotonic() >= library_count["until"]:
+        files = dict.fromkeys(T.LANGUAGES, 0)
+        ready = dict(files)
+        for series in library():
+            files[series["language"]] += len(series["files"])
+            ready[series["language"]] += sum(f["translated"] for f in series["files"])
+        library_count.update(until=time.monotonic() + LIBRARY_SECONDS, gauges=[
+            (name, {"language": lang}, n) for name, found in (("library_files", files), ("library_translated_files", ready))
+            for lang, n in found.items()])
+    return library_count["gauges"]
+
+
+def gauges():
+    with queue.lock:
+        states = [i["state"] for i in queue.items]
+        started = next((i["started"] for i in queue.items if i["state"] == "running"), None)
+        paused = queue.paused and ("plan_limit" if queue.paused["until"] else "error")
+    try:
+        with T.DB.reading() as run:
+            run("SELECT value FROM state WHERE key = 'version'")
+        up = 1
+    except (db.Unavailable, config.ConfigError):
+        up = 0
+    try:
+        counted = library_gauges()
+    except OSError as error:  # without these, rather than nothing at all
+        print(f"Metrics: the library can't be read ({error}).", flush=True)
+        counted = []
+    return [("database_up", {}, up), *counted,
+            *(("queue_files", {"state": state}, states.count(state)) for state in ("waiting", "running", "failed")),
+            *(("queue_paused", {"reason": reason}, int(paused == reason)) for reason in ("plan_limit", "error")),
+            ("running_seconds", {}, time.time() - started if started else 0)]
 
 
 # ------------------------------------------------------------------- review
@@ -558,9 +623,16 @@ async def lifespan(_):
         language_folder(LANGUAGE).mkdir(parents=True, exist_ok=True)
     except OSError:
         pass  # Settings shows it as missing
+    server = None
+    if METRICS_PORT:
+        metrics.prepare(T.LANGUAGES)
+        server = metrics.serve(int(METRICS_PORT), gauges)
     queue.start()
     yield
     queue.stop()
+    if server:
+        server.shutdown()
+        server.server_close()
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)

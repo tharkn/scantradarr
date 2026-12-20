@@ -2,6 +2,7 @@
 !requirements.txt
 !config.py
 !db.py
+!metrics.py
 !model_files.py
 !fonts
 !translate.py

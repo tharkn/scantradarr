@@ -25,6 +25,9 @@ width (390 px), with no error in the console.
 - The language of a series is its own choice if it has one, otherwise the one in Settings. `language_of()` is the only
   place that decides it.
 
+- Metrics (`metrics.py`): on their own port, without login, so never a name of a series or a file in them. `translate.py` sends
+  counters with `metrics.report()`. A new metric goes in `HELP`, in `prepare()` if it is a counter, and in `README.md`.
+
 ## Rules
 
 - Never write to the library. Never overwrite or delete a translated file without an explicit action of the user.

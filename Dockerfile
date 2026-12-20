@@ -27,7 +27,7 @@ os.chmod("/usr/local/bin/claude", 0o755)
 PY
 
 COPY fonts/ fonts/
-COPY config.py db.py languages.py model_files.py translate.py web.py ./
+COPY config.py db.py languages.py metrics.py model_files.py translate.py web.py ./
 COPY static/ static/
 # Fails the build if something is missing.
 RUN SCANTRADARR_NO_LOGIN=1 SCANTRADARR_DATA=/tmp/check SCANTRADARR_LIBRARY=/tmp SCANTRADARR_OUT=/tmp python -c "import web" \
