@@ -12,7 +12,7 @@ Only French is supported for now; `languages.py` says how to add a language.
 - Shows the library as series, volumes and chapters, and translates what you pick, one file at a time.
 - Hardlinks files that are already in the right language instead of translating them.
 - Keeps one glossary per series and language (names, terms, tu or vous, style notes) and adds to it as it translates.
-- Shows original and translated pages side by side, to correct a line and redraw the page.
+- Shows original and translated pages side by side, to correct a line and redraw the page. The left and right arrow keys turn the pages.
 - Never changes the files of the library.
 
 ## How a file is translated

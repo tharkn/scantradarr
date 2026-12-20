@@ -568,6 +568,14 @@ function openMenu(open) {
 menu.addEventListener("click", () => openMenu(menuLinks.hidden));
 menuLinks.addEventListener("click", () => phone.matches && openMenu(false));
 document.addEventListener("click", (event) => phone.matches && !event.target.closest(".group-nav") && openMenu(false));
+// Left and right arrows turn the pages in Review, like its two buttons. While typing, they move the cursor.
+document.addEventListener("keydown", (event) => {
+  const name = { ArrowLeft: "Previous page", ArrowRight: "Next page" }[event.key];
+  if (!name || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (event.target.closest("textarea, select, input:not([type=checkbox]), dialog")) return;
+  const button = document.querySelector(`.pager [aria-label="${name}"]`);
+  if (button) { event.preventDefault(); button.click(); }
+});
 document.addEventListener("keydown", (event) => { if (event.key === "Escape" && phone.matches && !menuLinks.hidden) { openMenu(false); menu.focus(); } });
 
 let current = location.hash;
