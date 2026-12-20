@@ -706,6 +706,27 @@ def test_translation_records_what_to_check(client, done, tmp_path, monkeypatch):
 
 # ---------------------------------------------------------------- pipeline
 
+def test_a_line_is_read_without_its_neighbours_letters(load):
+    import numpy as np
+    T = load(SCANTRADARR_NO_LOGIN="1").T
+    page = np.full((120, 300, 3), 254, np.uint8)
+    page[40:60, 30:90] = 0     # its own letters
+    page[40:60, 104:130] = 0   # the first letter of the next bubble's text, inside the crop's margin
+    page[5:12, 200:260] = 0    # something far away
+    box, neighbour = [28, 38, 92, 62], [102, 36, 190, 64]
+    plain = T.own_crop(page, box, None, [], 10)[0]
+    assert plain.shape == (44, 84, 3) and (plain == 0).any(), "nothing to keep apart: the crop as it was"
+    crop, x, y = T.own_crop(page, box, [10, 10, 296, 110], [neighbour], 10)
+    assert (x, y) == (18, 28)
+    assert (crop[40 - y:60 - y, 30 - x:90 - x] == 0).all(), "its own letters are untouched"
+    assert (crop[40 - y:60 - y, 104 - x:130 - x] == 254).all(), "the neighbour's are painted over"
+    page[40:60, 30:90] = 80  # letters on a flat background that the bubble is not told apart from
+    assert (T.own_crop(page, box, [10, 10, 296, 110], [neighbour], 10)[0][40 - y:60 - y, 30 - x:90 - x] == 80).all()
+    overlapping = [50, 38, 140, 64]  # part of the same line: left alone
+    kept = T.own_crop(page, box, None, [overlapping], 10)[0]
+    assert (kept[40 - y:60 - y, 104 - x:110 - x] == 0).all()
+
+
 def test_parts_never_split_a_page(load):
     T = load(SCANTRADARR_NO_LOGIN="1").T
     pages = [(f"p{i}", [0] * 9) for i in range(100)]

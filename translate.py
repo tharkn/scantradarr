@@ -148,13 +148,63 @@ def detect(net, page, threshold=0.35):
 
 # --------------------------------------------------------------------- read
 
-def ocr(page, box):
-    """English lines in a box: (text, mean confidence, line boxes on the page)."""
-    pad = 10
+SLACK = 12  # px around a text box that are still read
+
+
+def own_crop(page, box, bubble, others, pad):
+    """(crop, x, y): the page around a text box, with the other text boxes, and whatever is outside the box's own bubble,
+    painted over in the background colour, so that a neighbour's letters, or a sound effect across the outline, are not
+    read as its own. Nothing inside the box itself is touched. The bubble is left alone when it has no flat background,
+    or when painting it would take away some of the box's own letters."""
     h, w = page.shape[:2]
     x1, y1 = max(0, box[0] - pad), max(0, box[1] - pad)
     x2, y2 = min(w, box[2] + pad), min(h, box[3] + pad)
-    found = (read_vision if Vision else read_rapid)(page[y1:y2, x1:x2])
+    crop = page[y1:y2, x1:x2]
+    if bubble is None and not others:
+        return crop, x1, y1
+    colour, flat = background(page, box, [])
+    paint = np.round(colour).astype(np.uint8)
+    beside = [o for o in others if iou_min(box, o) < 0.25 and o[0] < x2 and o[2] > x1 and o[1] < y2 and o[3] > y1]  # not a part of this one
+    crop = crop.copy()
+    for ox1, oy1, ox2, oy2 in beside:
+        crop[max(0, oy1 - y1):max(0, oy2 - y1), max(0, ox1 - x1):max(0, ox2 - x1)] = paint
+    # a little room for letters the detector cut, but not for the tails of what is next to it
+    near = np.zeros(crop.shape[:2], bool)
+    near[max(0, box[1] - SLACK - y1):box[3] + SLACK - y1, max(0, box[0] - SLACK - x1):box[2] + SLACK - x1] = True
+    crop[~near] = paint
+    crop[box[1] - y1:box[3] - y1, box[0] - x1:box[2] - x1] = page[box[1]:box[3], box[0]:box[2]]
+    if bubble is None or not flat:
+        return crop, x1, y1
+    rx1, ry1, rx2, ry2 = min(x1, bubble[0]), min(y1, bubble[1]), max(x2, bubble[2]), max(y2, bubble[3])
+    region = page[ry1:ry2, rx1:rx2]
+    near = (np.abs(region.astype(int) - colour).max(axis=2) < 40).astype(np.uint8)
+    near = cv2.morphologyEx(near, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    _, labels = cv2.connectedComponents(near)
+    inside = labels[box[1] - ry1:box[3] - ry1, box[0] - rx1:box[2] - rx1]
+    inside = inside[inside > 0]
+    if not inside.size:
+        return crop, x1, y1
+    own = (labels == np.bincount(inside).argmax()).astype(np.uint8)
+    own = cv2.dilate(own, np.ones((11, 11), np.uint8))  # thin letters, even where they touch the outline
+    _, rest = cv2.connectedComponents(1 - own)  # what is enclosed by the bubble, such as the middle of fat letters
+    edge = np.unique(np.concatenate([rest[0], rest[-1], rest[:, 0], rest[:, -1]]))
+    own = own | (~np.isin(rest, edge) & (own == 0))
+    keep = own[y1 - ry1:y2 - ry1, x1 - rx1:x2 - rx1].astype(bool)
+    ink = np.abs(crop.astype(int) - colour).max(axis=2) > 90
+    mine = np.zeros_like(ink)
+    mine[box[1] - y1:box[3] - y1, box[0] - x1:box[2] - x1] = True
+    if (ink & mine & ~keep).sum() > 0.03 * max(1, (ink & mine).sum()):
+        return crop, x1, y1
+    crop = crop.copy()
+    keep[box[1] - y1:box[3] - y1, box[0] - x1:box[2] - x1] = True
+    crop[~keep] = paint
+    return crop, x1, y1
+
+
+def ocr(page, box, bubble=None, others=()):
+    """English lines in a box: (text, mean confidence, line boxes on the page)."""
+    crop, x1, y1 = own_crop(page, box, bubble, others, 10)
+    found = (read_vision if Vision else read_rapid)(crop)
     lines = [(text, sure, [int(x1 + a), int(y1 + b), int(x1 + c), int(y1 + d)]) for text, sure, (a, b, c, d) in found]
     text = " ".join(l[0] for l in lines).strip()
     confidence = float(np.mean([l[1] for l in lines])) if lines else 0.0
@@ -253,10 +303,10 @@ def analyse(pages, keys, net, model, tick=lambda: None):
         bubbles, texts = detect(net, page)
         blocks = []
         for box in texts:
-            text, confidence, lines = ocr(page, box)
             owner = max(bubbles, key=lambda b: iou_min(box, b), default=None)
             if owner is not None and iou_min(box, owner) < 0.6:
                 owner = None
+            text, confidence, lines = ocr(page, box, owner, [t for t in texts if t is not box])
             blocks.append({"box": box, "bubble": owner, "text": text,
                            "confidence": round(confidence, 2), "lines": lines})
         out[name] = reading_order(blocks)
@@ -280,9 +330,8 @@ def reread(pages, analysis, model, tile=360, columns=4, rows=4):
             sheet = Image.new("RGB", (columns * tile, rows * tile), (90, 120, 200))
             draw = ImageDraw.Draw(sheet)
             for k, (name, block) in enumerate(todo[start:start + per_sheet]):
-                x1, y1, x2, y2 = block["box"]
-                h, w = pages[name].shape[:2]
-                crop = Image.fromarray(pages[name][max(0, y1 - 8):min(h, y2 + 8), max(0, x1 - 8):min(w, x2 + 8)])
+                crop = Image.fromarray(own_crop(pages[name], block["box"], block["bubble"],
+                                                [b["box"] for b in analysis[name] if b is not block], 8)[0])
                 scale = min((tile - 16) / crop.width, (tile - 56) / crop.height, 3)
                 crop = crop.resize((max(1, int(crop.width * scale)), max(1, int(crop.height * scale))))
                 x, y = k % columns * tile, k // columns * tile
