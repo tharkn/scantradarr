@@ -148,7 +148,9 @@ On SQLite by default. On PostgreSQL, with a database kept for this (its tables a
 
     TEST_POSTGRES="host port database user password" .venv/bin/python -m pytest tests -q
 
-## Licences of what it uses
+## Licence
+
+The code of this project is under the MIT licence (`LICENSE`). What it uses keeps its own:
 
 Detector and LaMa models: Apache 2.0 ([ogkalu](https://huggingface.co/ogkalu)). Text mask model: from
 [manga-image-translator](https://github.com/zyddnys/manga-image-translator), GPL-3.0. Text reader: RapidOCR, Apache 2.0.
