@@ -514,42 +514,39 @@ function databaseForm(saved) {
 async function settingsScreen() {
   let saved = await api("/api/settings");
   const database = databaseForm(saved);
-  const field = (id, label, hint) => {
+  const field = (id, label, hint, picked = (path) => path) => {
     const input = h("input", { id, type: "text", spellcheck: "false", autocomplete: "off", oninput: () => update() }), note = h("p.warning");
     input.value = saved[id];
     const browse = h("button.btn", { type: "button", onclick: attempt(async () => {
       const path = await chooseFolder(label, input.value);
-      if (path !== null) { input.value = path; update(); }
+      if (path !== null) { input.value = picked(path, input.value); update(); }
       browse.focus();
     }) }, icon("folder"), "Browse");
     return { input, note, row: h("div.setting", {}, h("label", { for: id }, label), h("div.tools", {}, input, browse), h("p.hint", {}, hint), note) };
   };
   const library = field("library", "Library folder", "Where your manga are, with one folder per series. The app never changes these files.");
-  const out = field("out", "Translated folder", "Where the translated files go, with the same file names as in the library. If the last folder of the path doesn't exist, it is created.");
-  const example = h("p.hint"), pattern = h("input", { id: "pattern", type: "text", spellcheck: "false", autocomplete: "off", oninput: () => update() });
-  pattern.value = saved.pattern;
+  const out = field("out", "Translated folder", "Where the translated files go, with the same file names as in the library. The app adds the language code, then one folder per series, and creates the folders that are missing.",
+    (path, before) => `${path === "/" ? "" : path}/${before.trim().replace(/\/+$/, "").split("/").pop() || "mangas_translated"}`);
+  const example = h("p.hint");
   const models = h("input", { id: "models", type: "text", inputmode: "url", spellcheck: "false", autocomplete: "off", oninput: () => update() });
   models.value = saved.models;
   const warning = h("div.notice", {}, h("p")), save = h("button.btn.primary", { type: "submit" }, "Save settings"), language = h("select", { id: "default-language", onchange: () => update() }, languageOptions(saved.language));
-  const changed = () => library.input.value !== saved.library || out.input.value !== saved.out || language.value !== saved.language || pattern.value !== saved.pattern || models.value !== saved.models;
+  const changed = () => library.input.value !== saved.library || out.input.value !== saved.out || language.value !== saved.language || models.value !== saved.models;
   function update() {
     save.disabled = !changed();
     library.note.textContent = saved.library_missing && library.input.value === saved.library ? "This folder doesn't exist at the moment." : "";
     out.note.textContent = saved.out_missing && out.input.value === saved.out ? "This folder doesn't exist at the moment." : "";
-    const ready = pattern.value.includes("{series}") && pattern.value.includes("{lang}");
-    example.textContent = ready ? `Naruto in ${languageName(language.value)} goes to ${out.input.value.replace(/\/$/, "")}/${pattern.value.trim().replaceAll("{lang}", language.value.toUpperCase()).replaceAll("{series}", "Naruto")}`
-      : "Use both {series} and {lang}, so that languages never mix.";
+    example.textContent = `Naruto in ${languageName(language.value)} goes to ${out.input.value.trim().replace(/\/+$/, "")}_${language.value}/Naruto`;
     warning.hidden = !saved.warning || changed();
     warning.firstChild.textContent = saved.warning ?? "";
   }
   screen("Settings", [], h("form.narrow", { onsubmit: (event) => { event.preventDefault(); attempt(async () => {
-    saved = await api("/api/settings", "PUT", { library: library.input.value, out: out.input.value, language: language.value, pattern: pattern.value, models: models.value });
+    saved = await api("/api/settings", "PUT", { library: library.input.value, out: out.input.value, language: language.value, models: models.value });
     langs = await api("/api/languages");
-    library.input.value = saved.library; out.input.value = saved.out; pattern.value = saved.pattern; models.value = saved.models;
+    library.input.value = saved.library; out.input.value = saved.out; models.value = saved.models;
     update(); toast("Settings saved");
   })(); } }, warning, h("section.card", {}, h("h2", {}, "Folders"), library.row, out.row,
-    h("div.setting", {}, h("label", { for: "pattern" }, "Series folder names"), h("div.tools", {}, pattern), example,
-      h("p.hint", {}, "{series} is the name of the series and {lang} the language code. A / makes a folder inside another. Saving a change renames the series folders that are already there.")),
+    example,
     h("p.hint", {}, "If you change the translated folder, files already in the old one stay there: move them yourself if you want to keep them in the list.")),
     h("section.card", {}, h("h2", {}, "Language"), h("div.setting", {}, h("label", { for: "default-language" }, "Translate into"), h("div.tools", {}, language),
       h("p.hint", {}, `${supported()} A series can have its own language, chosen on its page.`))),

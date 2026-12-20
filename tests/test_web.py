@@ -7,6 +7,7 @@ import importlib
 import io
 import json
 import os
+import shutil
 import sys
 import threading
 import time
@@ -222,8 +223,8 @@ def test_refuses_to_start_without_settings(load):
 # ------------------------------------------------------- library and queue
 
 def test_library(client, tmp_path):
-    cbz(tmp_path / "out" / "A FR" / "A - Ch. 0001.cbz")
-    cbz(tmp_path / "out" / "A FR" / "A - Ch. 0009.cbz")
+    cbz(tmp_path / "out_fr" / "A" / "A - Ch. 0001.cbz")
+    cbz(tmp_path / "out_fr" / "A" / "A - Ch. 0009.cbz")
     (series,) = client.get("/api/library").json()
     assert [(f["label"], f["translated"]) for f in series["files"]] == [("Vol. 3", False), ("Ch. 1", True), ("Ch. 2.5", False)]
     assert [f["label"] for f in series["orphans"]] == ["Ch. 9"]
@@ -252,7 +253,7 @@ def test_queue_runs_in_order(client, tmp_path):
     rels = ["A/A - Ch. 0001.cbz", "A/A - Vol. 03.cbz"]
     client.post("/api/queue", json={"paths": rels})
     until(lambda: all(state(client, r) == "done" for r in rels))
-    assert all((tmp_path / "out" / r.replace("A/", "A FR/")).is_file() for r in rels)
+    assert all((tmp_path / "out_fr" / r).is_file() for r in rels)
 
 
 def test_failure_does_not_stop_the_queue(client, tmp_path):
@@ -309,7 +310,7 @@ def done(client, tmp_path):
     T.Chapter(tmp_path / "lib" / rel).save("fr", {"001-1": {"en": "Hello Hero", "text": "Salut", "skip": False}}, {"001.jpg": [block], "002.jpg": []})
     with T.Glossary("A", "fr").editing() as data:
         data["terms"]["Hero"] = "Héros"
-    cbz(tmp_path / "out" / rel.replace("A/", "A FR/"))
+    cbz(tmp_path / "out_fr" / rel)
     return rel
 
 
@@ -420,7 +421,7 @@ def test_avif_pages_are_kept(load, tmp_path, monkeypatch):
 def test_french_files_are_linked(load, tmp_path, monkeypatch, line, linked):
     web = load(SCANTRADARR_NO_LOGIN="1")
     T, rel = web.T, "A/A - Vol. 03.cbz"
-    made = tmp_path / "out/A FR/A - Vol. 03.cbz"
+    made = tmp_path / "out_fr/A/A - Vol. 03.cbz"
     monkeypatch.setattr(T, "detect", lambda net, page: ([], [[1, 1, 9, 9]]))
     monkeypatch.setattr(T, "ocr", lambda page, box: (line, 1.0, []))
     asked = []
@@ -429,7 +430,7 @@ def test_french_files_are_linked(load, tmp_path, monkeypatch, line, linked):
     for _ in range(2):  # linking again is harmless
         T.translate_chapter(tmp_path / "lib" / rel, made, "m", lambda name: None, "fr")
     assert made.samefile(tmp_path / "lib" / rel) == linked == (not asked)
-    assert not list((tmp_path / "out").rglob("*.part"))
+    assert not list((tmp_path / "out_fr").rglob("*.part"))
     item = next(f for f in web.library()[0]["files"] if f["path"] == rel)
     assert item["translated"] and item["linked"] == linked
     original = (tmp_path / "lib" / rel).read_bytes()
@@ -446,30 +447,30 @@ def test_change_folders(load, tmp_path):
     with TestClient(web.app) as c:
         now = c.get("/api/settings").json()
         assert now["library"] == str(tmp_path / "lib") and not now["out_missing"] and now["warning"] is None
-        reply = c.put("/api/settings", json={"library": str(tmp_path / "other"), "out": str(tmp_path / "Mangas FR"), "language": "fr", "pattern": "{series} {lang}"})
-        assert reply.status_code == 200 and (tmp_path / "Mangas FR").is_dir()
-        assert not list((tmp_path / "Mangas FR").iterdir()), "the link test leaves nothing behind"
+        reply = c.put("/api/settings", json={"library": str(tmp_path / "other"), "out": str(tmp_path / "new/tree/mangas"), "language": "fr"})
+        assert reply.status_code == 200 and (tmp_path / "new/tree/mangas_fr").is_dir()
+        assert not list((tmp_path / "new/tree/mangas_fr").iterdir()), "the link test leaves nothing behind"
         assert [s["name"] for s in c.get("/api/library").json()] == ["B"]
         c.post("/api/queue", json={"paths": ["B/B - Ch. 0001.cbz"]})
         until(lambda: state(c, "B/B - Ch. 0001.cbz") == "done")
-        assert (tmp_path / "Mangas FR/B FR/B - Ch. 0001.cbz").is_file()
+        assert (tmp_path / "new/tree/mangas_fr/B/B - Ch. 0001.cbz").is_file()
     assert load(SCANTRADARR_NO_LOGIN="1").LIBRARY == tmp_path / "other", "kept after a restart"
 
 
 def test_bad_folders_are_refused(client, tmp_path):
     lib, out = str(tmp_path / "lib"), str(tmp_path / "out")
-    for library, french in ((str(tmp_path / "nope"), out), ("lib", out), ("", out), (lib, lib), (lib, lib + "/FR"), (lib + "/A", lib),
-                            (lib, str(tmp_path / "no/such/tree")), (lib, str(tmp_path / "data/x")), (lib, "/")):
-        assert client.put("/api/settings", json={"library": library, "out": french, "language": "fr", "pattern": "{series} {lang}"}).status_code == 422, (library, french)
-    assert client.get("/api/settings").json()["library"] == lib and not (tmp_path / "no").exists()
+    for library, french in ((str(tmp_path / "nope"), out), ("lib", out), ("", out), (lib, lib + "/FR"), (lib, str(tmp_path / "lib/../lib/x")),
+                            (lib, str(tmp_path / "fake.py/x")), (lib, str(tmp_path / "data/x")), (lib, "/")):
+        assert client.put("/api/settings", json={"library": library, "out": french, "language": "fr"}).status_code == 422, (library, french)
+    assert client.get("/api/settings").json()["library"] == lib and not list((tmp_path / "lib").glob("*_fr"))
 
 
 def test_folders_wait_for_the_queue(client, tmp_path):
     cbz(tmp_path / "lib/A/slow.cbz")
     client.post("/api/queue", json={"paths": ["A/slow.cbz"]})
     until(lambda: state(client, "A/slow.cbz") == "running")
-    body = {"library": str(tmp_path / "lib"), "out": str(tmp_path / "out2"), "language": "fr", "pattern": "{series} {lang}"}
-    assert client.put("/api/settings", json=body).status_code == 409 and not (tmp_path / "out2").exists()
+    body = {"library": str(tmp_path / "lib"), "out": str(tmp_path / "out2"), "language": "fr"}
+    assert client.put("/api/settings", json=body).status_code == 409 and not (tmp_path / "out2_fr").exists()
 
 
 def test_link_warning(client, monkeypatch):
@@ -534,7 +535,7 @@ def test_language_default_and_per_series(load, tmp_path, monkeypatch):
         until(lambda: state(c, "A/A - Vol. 03.cbz") == "done")
         c.put("/api/series", json={"series": "A", "language": None})
         assert of() == ("fr", False) and c.get("/api/glossary?series=A").json()["terms"] == {"Hero": "Héros"}
-        body = {k: c.get("/api/settings").json()[k] for k in ("library", "out", "pattern")}
+        body = {k: c.get("/api/settings").json()[k] for k in ("library", "out")}
         assert c.put("/api/settings", json={**body, "language": "xx"}).json()["language"] == "xx" and of() == ("xx", False)
         assert c.put("/api/settings", json={**body, "language": "fr"}).status_code == 200
         c.put("/api/series", json={"series": "A", "language": "fr"})
@@ -546,8 +547,8 @@ def test_other_languages_are_refused(client, tmp_path):
     assert list(client.get("/api/languages").json()["languages"]) == ["fr"]
     reply = client.put("/api/series", json={"series": "A", "language": "es"})
     assert reply.status_code == 422 and reply.json()["detail"] == "Only French is supported for now."
-    assert client.put("/api/settings", json={"library": str(tmp_path / "lib"), "out": str(tmp_path / "out2"), "language": "es", "pattern": "{series} {lang}"}).status_code == 422
-    assert not (tmp_path / "out2").exists() and client.put("/api/series", json={"series": "..", "language": "fr"}).status_code == 404
+    assert client.put("/api/settings", json={"library": str(tmp_path / "lib"), "out": str(tmp_path / "out2"), "language": "es"}).status_code == 422
+    assert not (tmp_path / "out2_fr").exists() and client.put("/api/series", json={"series": "..", "language": "fr"}).status_code == 404
 
 
 def test_second_language_shares_the_reading(load, tmp_path, monkeypatch):
@@ -564,36 +565,28 @@ def test_second_language_shares_the_reading(load, tmp_path, monkeypatch):
     assert T.Chapter(path).translation("fr")["001-1"]["text"] == "French" and len(T.Chapter(path).translation("xx")) == 2
 
 
-# ------------------------------------------------------------- folder names
+# ------------------------------------------------------ translated folders
 
-def save_pattern(c, pattern):
-    body = {k: c.get("/api/settings").json()[k] for k in ("library", "out", "language")}
-    return c.put("/api/settings", json={**body, "pattern": pattern})
+def save_out(c, out):
+    body = {k: c.get("/api/settings").json()[k] for k in ("library", "language")}
+    return c.put("/api/settings", json={**body, "out": str(out)})
 
 
 def files(root):
     return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
 
 
-def test_changing_folder_names_renames_what_is_there(client, done, tmp_path):
-    out = tmp_path / "out"
-    (out / "A FR/cover.jpg").write_text("x")
-    (out / "Something else").mkdir()
-    for pattern, folder in (("{lang}/{series}", "FR/A"), ("[{lang}] {series}", "[FR] A"), ("{series} {lang}", "A FR")):
-        assert save_pattern(client, pattern).status_code == 200
-        assert files(out) == [f"{folder}/A - Ch. 0001.cbz", f"{folder}/cover.jpg"]
-        assert sorted(p.name for p in out.iterdir()) == sorted([folder.split("/")[0], "Something else"]), "no empty folders left"
-        assert client.get("/api/library").json()[0]["files"][1]["translated"]
-        assert client.get("/api/page", params={"path": done, "name": "001.jpg", "side": "translated"}).status_code == 200
-
-
-def test_bad_folder_names_change_nothing(client, done, tmp_path):
-    (tmp_path / "out/FR/A").mkdir(parents=True)
-    before = files(tmp_path / "out")
-    assert save_pattern(client, "{lang}/{series}").status_code == 409, "never overwrites another folder"
-    for pattern in ("{series}", "{lang}", "", "../{series} {lang}", "/{series} {lang}", "{series}//{lang}", "{series} {lang}/", ".{series} {lang}", "{series}: {lang}", "{series} {lang}/x"):
-        assert save_pattern(client, pattern).status_code == 422, pattern
-    assert files(tmp_path / "out") == before and client.get("/api/settings").json()["pattern"] == "{series} {lang}"
+def test_missing_folders_are_created(load, tmp_path):
+    out = tmp_path / "not/there/mangas_translated"
+    web = load(SCANTRADARR_NO_LOGIN="1", SCANTRADARR_OUT=out)
+    with TestClient(web.app) as c:
+        assert (tmp_path / "not/there/mangas_translated_fr").is_dir() and not c.get("/api/settings").json()["out_missing"]
+        shutil.rmtree(tmp_path / "not")
+        c.post("/api/queue", json={"paths": ["A/A - Vol. 03.cbz"]})
+        until(lambda: state(c, "A/A - Vol. 03.cbz") == "done")
+        assert files(tmp_path / "not") == ["there/mangas_translated_fr/A/A - Vol. 03.cbz"] and not out.exists()
+        shutil.rmtree(tmp_path / "not")
+        assert save_out(c, out).status_code == 200 and (tmp_path / "not/there/mangas_translated_fr").is_dir()
 
 
 def test_languages_have_their_own_folder(load, tmp_path, monkeypatch):
@@ -607,9 +600,7 @@ def test_languages_have_their_own_folder(load, tmp_path, monkeypatch):
             c.post("/api/queue", json={"paths": [rel]})
             until(lambda: state(c, rel) == "done")
             assert c.get("/api/library").json()[0]["files"][0]["translated"]
-        assert files(tmp_path / "out") == ["A FR/A - Vol. 03.cbz", "A XX/A - Vol. 03.cbz"]
-        assert save_pattern(c, "{lang}/{series}").status_code == 200
-        assert files(tmp_path / "out") == ["FR/A/A - Vol. 03.cbz", "XX/A/A - Vol. 03.cbz"], "every language is renamed"
+        assert all(files(tmp_path / f"out_{lang}") == ["A/A - Vol. 03.cbz"] for lang in ("fr", "xx"))
 
 
 # ------------------------------------------------------------------ models
@@ -654,7 +645,7 @@ def test_models_address_in_settings(load, store, monkeypatch):
     monkeypatch.setenv("SCANTRADARR_MODELS_URL", "")
     web = load(SCANTRADARR_NO_LOGIN="1")
     with TestClient(web.app) as c:
-        body = {k: v for k, v in c.get("/api/settings").json().items() if k in ("library", "out", "language", "pattern", "models")}
+        body = {k: v for k, v in c.get("/api/settings").json().items() if k in ("library", "out", "language", "models")}
         assert body["models"] == web.T.model_files.ADDRESS
         for bad in ("", "ftp://x", "file:///etc", address + "/nothing"):
             assert c.put("/api/settings", json={**body, "models": bad}).status_code == 422, bad
@@ -667,38 +658,38 @@ def test_models_address_in_settings(load, store, monkeypatch):
 # -------------------------------------------------------------- config.yaml
 
 def test_config_is_created_from_the_environment(load, tmp_path):
-    web = load(SCANTRADARR_NO_LOGIN="1", SCANTRADARR_PATTERN="{lang}/{series}")
+    web = load(SCANTRADARR_NO_LOGIN="1", SCANTRADARR_OUT="/a/first")
     text = (tmp_path / "data/config.yaml").read_text()
-    assert f'library: "{tmp_path}/lib"' in text and 'folder_names: "{lang}/{series}"' in text and "# Where your manga are" in text
+    assert f'library: "{tmp_path}/lib"' in text and 'translated: "/a/first"' in text and "# Where your manga are" in text
     assert "\nseries:" not in text
-    web = load(SCANTRADARR_NO_LOGIN="1", SCANTRADARR_PATTERN="{series} {lang}")
-    assert web.PATTERN == "{lang}/{series}", "the file wins"
+    web = load(SCANTRADARR_NO_LOGIN="1", SCANTRADARR_OUT="/a/second")
+    assert str(web.OUT) == "/a/first", "the file wins"
     assert (tmp_path / "data/config.yaml").read_text() == text
 
 
 def test_config_fills_settings_and_follows_the_app(load, tmp_path):
     path = tmp_path / "data/config.yaml"
     path.parent.mkdir()
-    path.write_text("# mine\nlanguage: fr   # why not\nfolder_names: '[{lang}] {series}'\nseries:\n  # a number is a name too\n  86:\n    language: fr\n")
+    path.write_text("# mine\nlanguage: fr   # why not\nseries:\n  # a number is a name too\n  86:\n    language: fr\n")
     web = load(SCANTRADARR_NO_LOGIN="1")
     with TestClient(web.app) as c:
         seen = c.get("/api/settings").json()
-        assert seen["pattern"] == "[{lang}] {series}" and seen["config"] == str(path) and web.language_of("86") == "fr" and web.SERIES_LANGUAGE == {"86": "fr"}
-        path.write_text(path.read_text() + f"translated: {tmp_path}/by-hand\n")  # edited while the app runs
+        assert seen["config"] == str(path) and web.language_of("86") == "fr" and web.SERIES_LANGUAGE == {"86": "fr"}
+        path.write_text(path.read_text() + f"library: {tmp_path}/by-hand\n")  # edited while the app runs
         c.put("/api/series", json={"series": "A", "language": "fr"})
-        assert save_pattern(c, "{series} ({lang})").status_code == 200
+        assert save_out(c, tmp_path / "chosen").status_code == 200
         text = path.read_text()
         assert "# mine" in text and "language: fr   # why not" in text and "# a number is a name too" in text
-        assert 'folder_names: "{series} ({lang})"' in text and "  A:\n    language: fr\n" in text
-        assert f"translated: {tmp_path}/by-hand" in text, "an edit made by hand is kept"
+        assert f'translated: "{tmp_path}/chosen"' in text and "  A:\n    language: fr\n" in text
+        assert f"library: {tmp_path}/by-hand" in text, "an edit made by hand is kept"
         c.put("/api/series", json={"series": "A", "language": None})
         assert "  A:" not in path.read_text() and "86:" in path.read_text()
     web = load(SCANTRADARR_NO_LOGIN="1")
-    assert str(web.OUT) == f"{tmp_path}/by-hand" and web.PATTERN == "{series} ({lang})" and web.SERIES_LANGUAGE == {"86": "fr"}
+    assert str(web.LIBRARY) == f"{tmp_path}/by-hand" and web.OUT == tmp_path / "chosen" and web.SERIES_LANGUAGE == {"86": "fr"}
 
 
-@pytest.mark.parametrize("text, words", [("folder_names: {series} {lang}", "needs quotes"), ("langage: fr", "unknown setting langage"), ("language: xx", "Unknown language xx"),
-                                         ("language: 3", "must be text"), ("- a", "one setting per line"), ("series: [A]", "under series"), ("folder_names: 'x'", "use both"), ("series: {A: {language: xx}}", "Unknown language xx")])
+@pytest.mark.parametrize("text, words", [("translated: {a} {b}", "needs quotes"), ("langage: fr", "unknown setting langage"), ("language: xx", "Unknown language xx"),
+                                         ("language: 3", "must be text"), ("- a", "one setting per line"), ("series: [A]", "under series"), ("series: {A: {language: xx}}", "Unknown language xx")])
 def test_wrong_config_stops_the_app_with_a_reason(load, tmp_path, text, words):
     (tmp_path / "data").mkdir()
     (tmp_path / "data/config.yaml").write_text(text)
@@ -708,17 +699,17 @@ def test_wrong_config_stops_the_app_with_a_reason(load, tmp_path, text, words):
 
 
 def test_broken_or_read_only_config_changes_nothing(client, done, tmp_path):
-    path, before = tmp_path / "data/config.yaml", files(tmp_path / "out")
+    path, before = tmp_path / "data/config.yaml", files(tmp_path / "out_fr")
     text = path.read_text()
     path.write_text("a: b: c")
-    assert save_pattern(client, "{lang}/{series}").status_code == 409
+    assert save_out(client, tmp_path / "elsewhere").status_code == 409
     path.write_text(text)
     path.chmod(0o444)
-    reply = save_pattern(client, "{lang}/{series}")
+    reply = save_out(client, tmp_path / "elsewhere")
     assert reply.status_code == 409 and "read-only" in reply.json()["detail"]
     assert client.put("/api/series", json={"series": "A", "language": "fr"}).status_code == 409
     path.chmod(0o644)
-    assert files(tmp_path / "out") == before and path.read_text() == text and not client.web.SERIES_LANGUAGE
+    assert files(tmp_path / "out_fr") == before and not (tmp_path / "elsewhere_fr").exists() and path.read_text() == text and not client.web.SERIES_LANGUAGE
 
 
 # ---------------------------------------------------------------- database

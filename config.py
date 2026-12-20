@@ -10,7 +10,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
-TEXTS = ("library", "translated", "folder_names", "language", "models_url")
+TEXTS = ("library", "translated", "language", "models_url")
 POSTGRES = {"host": None, "port": 5432, "database": "scantradarr", "user": "scantradarr", "password": None}
 TEMPLATE = """\
 # Settings of Scantradarr. They can also be changed in the app, which then updates this file.
@@ -19,11 +19,9 @@ TEMPLATE = """\
 # Where your manga are, with one folder per series. The app never changes these files.
 library:
 
-# Where the translated files go.
+# Where the translated files go. The app adds the language code, then one folder per series, and creates what is missing:
+# /media/mangas_translated gives /media/mangas_translated_fr/Hell Mode
 translated:
-
-# Name of the folder of a series in it. Change it in the app rather than here: the app also renames the existing folders.
-folder_names:
 
 # Language to translate into. Only fr is supported for now.
 language:

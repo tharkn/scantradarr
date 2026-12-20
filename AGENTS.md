@@ -20,7 +20,8 @@ width (390 px), with no error in the console.
 - Database (`db.py`): queue, glossaries, and per file the reading (`pages`, shared by all languages) and the translation
   (`lines`, one set per language). `web.py` and `translate.py` both open it, so a change is one `DB.writing()` block.
   The web app picks the database when it starts or when Settings changes it, and hands it to `translate.py`.
-- Translations go to `<translated folder>/<pattern>/<same file name>`; the default pattern is `{series} {lang}`.
+- Translations go to `<translated folder>_<language code>/<series>/<same file name>`, e.g. `mangas_translated_fr/Hell Mode/`.
+  `language_folder()` is the only place that builds it. The app creates missing folders.
 - The language of a series is its own choice if it has one, otherwise the one in Settings. `language_of()` is the only
   place that decides it.
 

@@ -33,8 +33,8 @@ COPY static/ static/
 RUN SCANTRADARR_NO_LOGIN=1 SCANTRADARR_DATA=/tmp/check SCANTRADARR_LIBRARY=/tmp SCANTRADARR_OUT=/tmp python -c "import web" \
     && claude --version && rm -rf /tmp/check __pycache__
 
-# /library: English files (read only). /out: translated files. /data: settings, models, SQLite database.
-ENV SCANTRADARR_DATA=/data SCANTRADARR_LIBRARY=/library SCANTRADARR_OUT=/out HOME=/tmp DISABLE_AUTOUPDATER=1 PYTHONUNBUFFERED=1
+# Mount one folder as /media: the library and the translated files must be on one mount, for hardlinks. /data: settings, models, SQLite database.
+ENV SCANTRADARR_DATA=/data SCANTRADARR_LIBRARY=/media/mangas SCANTRADARR_OUT=/media/mangas_translated HOME=/tmp DISABLE_AUTOUPDATER=1 PYTHONUNBUFFERED=1
 VOLUME /data
 EXPOSE 8000
 # One process only: the queue lives in it. For the command line: python /app/translate.py

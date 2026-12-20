@@ -5,7 +5,7 @@ Environment:
   SCANTRADARR_DATA      settings, models, and the SQLite database when there is no PostgreSQL (see db.py)
   SCANTRADARR_POSTGRES_PASSWORD   used instead of the password in config.yaml
   SCANTRADARR_CONFIG    another place for config.yaml
-  SCANTRADARR_LIBRARY, SCANTRADARR_OUT, SCANTRADARR_PATTERN, SCANTRADARR_LANGUAGE, SCANTRADARR_MODELS_URL
+  SCANTRADARR_LIBRARY, SCANTRADARR_OUT, SCANTRADARR_LANGUAGE, SCANTRADARR_MODELS_URL
                         values for the settings that config.yaml doesn't have, so for the first start
   OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, PUBLIC_URL   single sign-on
   OIDC_GROUP      optional: only members of this group may sign in
@@ -59,9 +59,8 @@ def first(key, variable, default):
     return saved.get(key) or os.environ.get(variable) or default
 
 
-LIBRARY = Path(first("library", "SCANTRADARR_LIBRARY", "/library")).resolve()
-OUT = Path(first("translated", "SCANTRADARR_OUT", "/out")).resolve()
-PATTERN = first("folder_names", "SCANTRADARR_PATTERN", "{series} {lang}")  # folders in OUT
+LIBRARY = Path(first("library", "SCANTRADARR_LIBRARY", "/media/mangas")).resolve()
+OUT = Path(first("translated", "SCANTRADARR_OUT", "/media/mangas_translated")).resolve()  # see language_folder()
 LANGUAGE = first("language", "SCANTRADARR_LANGUAGE", "fr")
 MODELS_URL = first("models_url", "SCANTRADARR_MODELS_URL", T.model_files.ADDRESS).rstrip("/")
 os.environ["SCANTRADARR_MODELS_URL"] = MODELS_URL  # for translate.py
@@ -87,8 +86,10 @@ def original(rel):
     return path
 
 
-def output_folder(series, lang, pattern=None):
-    return (pattern or PATTERN).replace("{lang}", lang.upper()).replace("{series}", series)
+def language_folder(lang, out=None):
+    """Everything translated into one language: /media/mangas_translated becomes /media/mangas_translated_fr."""
+    out = out or OUT
+    return out.with_name(f"{out.name}_{lang}")
 
 
 def translated(rel, lang=None):
@@ -96,21 +97,13 @@ def translated(rel, lang=None):
     parts = Path(rel).parts
     if len(parts) != 2 or ".." in parts or parts[0] == "/" or Path(rel).suffix.lower() != ".cbz":
         raise HTTPException(404, "Unknown file.")
-    return OUT / output_folder(parts[0], lang or language_of(parts[0])) / parts[1]
+    return language_folder(lang or language_of(parts[0])) / parts[0] / parts[1]
 
 
-def translated_folders(pattern=None):
-    """[(series, language, folder)] for what is in OUT; folders that don't fit the pattern are left alone."""
-    pattern = pattern or PATTERN
-    shapes = {lang: re.compile(re.escape(output_folder("\0", lang, pattern)).replace(re.escape("\0"), "(?P<s>[^/]+)", 1)
-                               .replace(re.escape("\0"), "(?P=s)")) for lang in T.LANGUAGES}
-    found = []
-    for folder in OUT.glob("/".join("*" * len(Path(pattern).parts))):
-        if folder.is_dir():
-            for lang, shape in shapes.items():
-                if match := shape.fullmatch(str(folder.relative_to(OUT))):
-                    found.append((match["s"], lang, folder))
-    return found
+def translated_folders():
+    """[(series, language, folder)] for what is already there."""
+    return [(folder.name, lang, folder) for lang in T.LANGUAGES for folder in language_folder(lang).glob("*")
+            if folder.is_dir() and not folder.name.startswith(".")]
 
 
 def describe(name):
@@ -298,10 +291,13 @@ class Queue:
 
     def translate(self, item):
         source, target = LIBRARY / item["path"], translated(item["path"], item["language"])
-        if not OUT.is_dir():  # a disk that is not mounted, for example
-            raise RuntimeError(f"The translated folder {OUT} does not exist. Check it in Settings.")
         if not source.is_file():
             raise RuntimeError("This file is not in the library any more.")
+        folder = language_folder(item["language"])
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise RuntimeError(f"The translated folder {folder} can't be created ({error.strerror}). Check it in Settings.")
         command = COMMAND + [str(source), "-o", str(target), f"--series={source.parent.name}",
                              "--lang", item["language"]] + (["--redo"] if item["redo"] else [])
         with self.lock:
@@ -396,9 +392,10 @@ def correct(rel, page, lines):
 def link_problem():
     """Try a real hardlink: two mounts of one disk look the same but refuse it."""
     sample = next(LIBRARY.glob("*/*.cbz"), None)
-    if not sample or not OUT.is_dir():
+    folder = language_folder(LANGUAGE)
+    if not sample or not folder.is_dir():
         return None
-    probe = OUT / f".link-test-{uuid.uuid4().hex}"
+    probe = folder / f".link-test-{uuid.uuid4().hex}"
     try:
         os.link(sample, probe)
         probe.unlink()
@@ -409,15 +406,15 @@ def link_problem():
 
 def settings():
     return {"library": str(LIBRARY), "out": str(OUT), "library_missing": not LIBRARY.is_dir(),
-            "out_missing": not OUT.is_dir(), "warning": link_problem(),
-            "language": LANGUAGE, "pattern": PATTERN, "models": MODELS_URL, "config": str(CONFIG),
+            "out_missing": not language_folder(LANGUAGE).is_dir(), "warning": link_problem(),
+            "language": LANGUAGE, "models": MODELS_URL, "config": str(CONFIG),
             "database": T.DB.where, "password_from_environment": bool(db.password_from_environment()),
             "postgres": T.DB.server and {**{k: v for k, v in T.DB.server.items() if k != "password"},
                                          "has_password": bool(T.DB.server["password"])}}
 
 
 def current():
-    return ({"library": str(LIBRARY), "translated": str(OUT), "folder_names": PATTERN, "language": LANGUAGE,
+    return ({"library": str(LIBRARY), "translated": str(OUT), "language": LANGUAGE,
              "models_url": MODELS_URL}, dict(SERIES_LANGUAGE))
 
 
@@ -461,79 +458,47 @@ def check_models(address):
     return address
 
 
-def check_pattern(text):
-    parts = text.strip().split("/")
-    if "{series}" not in text or "{lang}" not in text:
-        raise HTTPException(422, "Series folder names: use both {series} and {lang}, so that languages never mix.")
-    if any(not p.strip() or p != p.strip() or p.startswith(".") for p in parts) or re.search(r'[\\:*?"<>|\0]', text):
-        raise HTTPException(422, 'Series folder names: no empty or hidden folders, and none of \\ : * ? " < > |')
-    return text.strip()
-
-
-try:
-    check_pattern(PATTERN)
-except HTTPException as error:
-    sys.exit(error.detail)
 if not CONFIG.exists():
     config.create(CONFIG, *current())
 
 
-def rename_folders(pattern):
-    """Bring what is already translated to the new names, or change nothing at all."""
-    moves = [(folder, OUT / output_folder(series, lang, pattern)) for series, lang, folder in translated_folders()]
-    moves = [(old, new) for old, new in moves if old != new]
-    for _, new in moves:
-        if new.exists():
-            raise HTTPException(409, f"Series folder names: {new} already exists. Move it away or choose other names.")
-    done = []
+def make_folder(folder):
     try:
-        for old, new in moves:
-            new.parent.mkdir(parents=True, exist_ok=True)
-            old.rename(new)
-            done.append((old, new))
+        folder.mkdir(parents=True, exist_ok=True)
     except OSError as error:
-        for old, new in reversed(done):
-            old.parent.mkdir(parents=True, exist_ok=True)
-            new.rename(old)
-        raise HTTPException(422, f"Series folder names: {old.name} could not be renamed ({error.strerror}). Nothing was changed.")
-    finally:
-        for folder in {p for pair in moves for path in pair for p in path.parents if p != OUT and p.is_relative_to(OUT)}:
-            try:
-                folder.rmdir()  # only works when nothing is left in it
-            except OSError:
-                pass
+        raise HTTPException(422, f"Translated folder: {folder} can't be created ({error.strerror}).")
+    if not os.access(folder, os.W_OK | os.X_OK):
+        raise HTTPException(422, f"Translated folder: the app may not write in {folder}.")
 
 
-def change_folders(library_path, out_path, pattern):
-    global LIBRARY, OUT, PATTERN
-    pattern = check_pattern(pattern)
+def change_folders(library_path, out_path, language):
+    global LIBRARY, OUT
 
     def check(text, name):
         if not text.strip().startswith("/"):
             raise HTTPException(422, f"{name}: give the full path, starting with /.")
         return Path(text.strip()).resolve()
 
+    def overlap(a, b):
+        return a.is_relative_to(b) or b.is_relative_to(a)
+
     new, out, data = check(library_path, "Library folder"), check(out_path, "Translated folder"), T.DATA.resolve()
     if not new.is_dir() or not os.access(new, os.R_OK | os.X_OK):
         raise HTTPException(422, f"Library folder: {new} does not exist or can't be read.")
-    if new.is_relative_to(out) or out.is_relative_to(new):
+    if not out.name:
+        raise HTTPException(422, "Translated folder: add a name after the /, such as /mangas_translated.")
+    targets = [language_folder(lang, out) for lang in T.LANGUAGES]
+    if any(overlap(new, target) for target in targets):
         raise HTTPException(422, "The two folders must be separate, not one inside the other.")
-    if any(p.is_relative_to(data) or data.is_relative_to(p) for p in (new, out)):
+    if any(overlap(data, folder) for folder in (new, *targets)):
         raise HTTPException(422, f"{data} is where the app keeps its own data. Choose another folder.")
-    if (new, out, pattern) == (LIBRARY, OUT, PATTERN) and out.is_dir():
-        return
+    if (new, out) == (LIBRARY, OUT):
+        return make_folder(language_folder(language))
     with queue.lock:
         if any(i["state"] in ("waiting", "running") for i in queue.items) or redrawing.locked():
             raise HTTPException(409, "Folders can only be changed while the queue is empty.")
-        try:
-            out.mkdir(exist_ok=True)  # only the last part: a wrong path should not create a whole tree
-        except OSError as error:
-            raise HTTPException(422, f"Translated folder: {out} can't be created ({error.strerror}).")
-        if not os.access(out, os.W_OK | os.X_OK):
-            raise HTTPException(422, f"Translated folder: the app may not write in {out}.")
-        if out == OUT and pattern != PATTERN:
-            rename_folders(pattern)
-        LIBRARY, OUT, PATTERN = new, out, pattern
+        make_folder(language_folder(language, out))
+        LIBRARY, OUT = new, out
         save_settings()
 
 
@@ -590,7 +555,7 @@ queue = Queue()
 @asynccontextmanager
 async def lifespan(_):
     try:
-        OUT.mkdir(exist_ok=True)
+        language_folder(LANGUAGE).mkdir(parents=True, exist_ok=True)
     except OSError:
         pass  # Settings shows it as missing
     queue.start()
@@ -703,14 +668,14 @@ def get_settings():
 
 
 @app.put("/api/settings")
-def put_settings(library: str = Body(), out: str = Body(), language: str = Body(), pattern: str = Body(),
+def put_settings(library: str = Body(), out: str = Body(), language: str = Body(),
                  models: str | None = Body(None)):
     global LANGUAGE, MODELS_URL
     with config_lock:
         check_config()
         known_language(language)
         address = MODELS_URL if models is None else check_models(models)
-        change_folders(library, out, pattern)
+        change_folders(library, out, language)
         LANGUAGE, MODELS_URL = language, address
         os.environ["SCANTRADARR_MODELS_URL"] = address
         save_settings()
@@ -867,7 +832,7 @@ def download(path: str):
 
 def check_series(series):
     if series in ("", ".", "..") or Path(series).name != series or not any(
-            folder.is_dir() for folder in (LIBRARY / series, OUT / output_folder(series, language_of(series)))):
+            folder.is_dir() for folder in (LIBRARY / series, language_folder(language_of(series)) / series)):
         raise HTTPException(404, "This series is not in the library any more.")
 
 
