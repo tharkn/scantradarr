@@ -9,8 +9,10 @@ owner's requests, so this file is the memory between sessions. Update it when a 
     .venv/bin/python -m pytest tests -q          # a few seconds, no Claude call, no model needed
     .venv/bin/python translate.py FILE.cbz -o OUT --lang fr --series "Name"     # real translation: uses the owner's plan
 
-The wiki's Installation page shows how to run the web app locally. Check every screen you change in a real browser, at desktop and phone
-width (390 px), with no error in the console.
+The wiki's Installation page shows how to run the web app locally. After any change, check the **whole app**, not only the screens you
+changed: styles and scripts are shared, so a new class name can break another page. Run `python tests/screens.py URL FOLDER`
+(its first lines say how), look at every picture at desktop and phone width (390 px), and compare them with the last release:
+screens you did not change must be identical. No error in the console, no sideways scrolling.
 
 ## How it fits together
 

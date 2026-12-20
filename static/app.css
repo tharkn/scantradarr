@@ -127,9 +127,9 @@ section > p.dim { margin-bottom: 10px; }
 .lens { position: fixed; z-index: 5; pointer-events: none; background-color: #fff; background-repeat: no-repeat; border: 2px solid var(--blue); border-radius: 8px; box-shadow: 0 6px 24px rgb(0 0 0 / .6); }
 .lens[hidden] { display: none; }
 .btn[aria-pressed="true"] { border-color: var(--blue); }
-.checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: 4px 16px; margin: 6px 0; }
-.check { display: flex; align-items: center; gap: 8px; margin: 0; padding: 3px 0; }
-.check .pill { margin-left: auto; }
+.language-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: 4px 16px; margin: 6px 0; }
+.language-list label { display: flex; align-items: center; gap: 8px; margin: 0; padding: 3px 0; }
+.language-list .pill { margin-left: auto; }
 .setting .label { margin: 0 0 4px; color: var(--dim); }
 .shared { margin-bottom: 16px; }
 .shared summary { cursor: pointer; color: var(--blue-text); }

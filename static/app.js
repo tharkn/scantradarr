@@ -754,7 +754,7 @@ async function settingsScreen(page) {
   const known = [...Object.entries(langs.languages).map(([code, l]) => [code, l.name, true]), ...Object.entries(langs.planned).map(([code, name]) => [code, name, false])];
   const boxes = known.map(([code, name, works]) => {
     const box = h("input", { type: "checkbox", id: `lang-${code}`, value: code, checked: saved.languages.includes(code), onchange: () => update() });
-    return { code, box, row: h("label.check", { for: box.id }, box, name, !works && h("span.pill.gray", {}, "Not supported yet")), works };
+    return { code, box, row: h("label", { for: box.id }, box, name, !works && h("span.pill.gray", {}, "Not supported yet")), works };
   });
   const checked = () => boxes.filter((b) => b.box.checked).map((b) => b.code);
   const same = (a, b) => a.length === b.length && a.every((v) => b.includes(v));
@@ -779,7 +779,7 @@ async function settingsScreen(page) {
     example,
     h("p.hint", {}, "If you change the translated folder, files already in the old one stay there: move them yourself if you want to keep them in the list.")),
     h("section.card", {}, h("h2", {}, "Languages"), h("div.setting", {}, h("p.label", {}, "Languages you want"),
-      h("div.checks", {}, boxes.map((b) => b.row)),
+      h("div.language-list", {}, boxes.map((b) => b.row)),
       h("p.hint", {}, `${supported()} The others are kept for later: nothing is translated into them.`)),
       h("div.setting", {}, h("label", { for: "default-language" }, "Translate into"), h("div.tools", {}, language),
         h("p.hint", {}, "The language of every series, unless one has its own, chosen on its page."))),
