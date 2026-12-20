@@ -506,7 +506,7 @@ async function reviewScreen(path, number, asked) {
       const small = h("input", { type: "checkbox", id: `small-${line.id}` });
       const turn = h("select", { id: `turn-${line.id}` }, [[0, "Horizontal"], [90, "Vertical, reads upwards"], [-90, "Vertical, reads downwards"]].map(([value, name]) => h("option", { value: String(value) }, name)));
       text.value = line.text; keep.checked = line.skip; small.checked = line.small; turn.value = String(line.turn);
-      const choices = line.tight || line.small || line.turn;
+      const choices = line.tight || line.small || line.turn !== 0; // never 0: h() would print it
       const row = h("div.line", { "data-line": line.id, onfocusin: () => on !== line.id && choose(line.id, "list") },
         h("label", { for: text.id }, line.en), text,
         h("div.under", {}, keep, h("label", { for: keep.id }, "Leave in English")),
