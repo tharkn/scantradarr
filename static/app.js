@@ -15,6 +15,7 @@ const shapes = {
   settings: "M4 7h9M19 7h1M4 17h1M11 17h9M16 4.500a2.500 2.500 0 1 0 0 5a2.500 2.500 0 1 0 0-5M8 14.500a2.500 2.500 0 1 0 0 5a2.500 2.500 0 1 0 0-5",
   folder: "M3 6h6l2 2.500h10V19H3z",
   draw: "M20 4l-9 9M13 7l4 4M8 13c-2 0-3 1.600-3 3.500 0 1.500-1 2.500-2 3 4 1 8 0 8-3.500 0-1.700-1.300-3-3-3z",
+  zoom: "M10.500 4a6.500 6.500 0 1 0 0 13a6.500 6.500 0 1 0 0-13M15.500 15.500l5 5M10.500 7.500v6M7.500 10.500h6",
   log: "M5 6h14M5 12h14M5 18h9", check: "M12 3.500l9.500 16.500h-19zM12 10v4.500M12 17.300v.2",
 };
 function icon(name) {
@@ -561,12 +562,32 @@ async function reviewScreen(path, number, asked) {
     }), page.lines.length ? h("div.save", {}, save) : h("p.line", {}, "No English text was found on this page."));
   }
 
+  /* A lens follows the mouse over a page and shows the same spot, magnified, on both pages. */
+  const zoom = h("button.btn", { "aria-pressed": String(localStorage.getItem("zoom") !== "off"), title: "Magnify under the mouse",
+    onclick: () => { const now = zoom.getAttribute("aria-pressed") !== "true"; zoom.setAttribute("aria-pressed", String(now)); localStorage.setItem("zoom", now ? "on" : "off"); hideLenses(); } }, icon("zoom"), "Zoom");
+  const lenses = { original: h("div.lens", { hidden: true }), translated: h("div.lens", { hidden: true }) };
+  const hideLenses = () => Object.values(lenses).forEach((lens) => { lens.hidden = true; });
+  function magnify(event, from) {
+    if (zoom.getAttribute("aria-pressed") !== "true" || event.pointerType !== "mouse") return hideLenses();
+    const base = sheets[from].getBoundingClientRect(), x = (event.clientX - base.left) / base.width, y = (event.clientY - base.top) / base.height;
+    for (const [side, lens] of Object.entries(lenses)) {
+      const box = sheets[side].getBoundingClientRect(), img = sheets[side].querySelector("img");
+      lens.hidden = !img?.naturalWidth || !box.width;
+      if (lens.hidden) continue;
+      const scale = Math.min(2.2, Math.max(1.4, 0.7 * img.naturalWidth / box.width)), width = 220, height = 320;
+      Object.assign(lens.style, { left: `${box.left + x * box.width - width / 2}px`, top: `${box.top + y * box.height - height / 2}px`, width: `${width}px`, height: `${height}px`,
+        backgroundImage: `url("${img.currentSrc}")`, backgroundSize: `${box.width * scale}px ${box.height * scale}px`,
+        backgroundPosition: `${width / 2 - x * box.width * scale}px ${height / 2 - y * box.height * scale}px` });
+    }
+  }
+  for (const side of Object.keys(sheets)) { sheets[side].addEventListener("pointermove", (event) => magnify(event, side)); sheets[side].addEventListener("pointerleave", hideLenses); }
+
   const jump = h("select", { "aria-label": "Page", onchange: () => go(Number(jump.value)) }, data.pages.map((p, i) => h("option", { value: String(i + 1), selected: i === at }, `Page ${i + 1} of ${data.pages.length}`)));
   screen(`${data.series} ${data.label}`, [
     h("a.btn", { href: seriesLink(data.series) }, icon("back"), "Series"), h("a.btn", { href: `${seriesLink(data.series)}/glossary` }, icon("glossary"), "Glossary"),
-    h("a.btn", { href: `/api/download?path=${q(path)}` }, icon("download"), "Download"),
+    h("a.btn", { href: `/api/download?path=${q(path)}` }, icon("download"), "Download"), zoom,
     h("div.pager", {}, iconButton("back", "Previous page", { disabled: at === 0, onclick: () => go(at) }), jump, iconButton("next", "Next page", { disabled: at === data.pages.length - 1, onclick: () => go(at + 2) }))],
-    h("div.desk", {}, sheets.original, sheets.translated, list));
+    h("div.desk", {}, sheets.original, sheets.translated, list, lenses.original, lenses.translated));
   draw();
   if (page.lines.some((line) => line.id === asked)) choose(asked);
 }

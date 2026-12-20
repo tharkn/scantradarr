@@ -124,6 +124,9 @@ section > p.dim { margin-bottom: 10px; }
 .sheet { position: relative; border-radius: 4px; overflow: hidden; background: var(--side); }
 .sheet img { display: block; width: 100%; min-height: 12rem; }
 .sheet.busy img { opacity: .4; }
+.lens { position: fixed; z-index: 5; pointer-events: none; background-color: #fff; background-repeat: no-repeat; border: 2px solid var(--blue); border-radius: 8px; box-shadow: 0 6px 24px rgb(0 0 0 / .6); }
+.lens[hidden] { display: none; }
+.btn[aria-pressed="true"] { border-color: var(--blue); }
 .spot { position: absolute; padding: 0; background: none; border: 2px solid transparent; border-radius: 3px; cursor: pointer; }
 .spot:hover { border-color: var(--blue); }
 .spot.on { border: 3px solid var(--blue); background: rgb(47 111 228 / .14); }
