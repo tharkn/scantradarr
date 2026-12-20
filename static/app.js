@@ -392,7 +392,9 @@ async function reviewScreen(path, number) {
     if (from !== "list") {
       const row = list.querySelector(`.line[data-line="${CSS.escape(id)}"]`);
       row.scrollIntoView({ block: "nearest" });
-      row.querySelector("textarea").focus({ preventScroll: true });
+      const text = row.querySelector("textarea");
+      text.focus({ preventScroll: true });
+      text.dataset.untouched = ""; // the arrows still turn the pages, until you click or type in it
     }
   }
 
@@ -420,6 +422,7 @@ async function reviewScreen(path, number) {
         else edits[line.id] = { text: text.value, skip: keep.checked };
         save.disabled = !dirty();
       };
+      for (const kind of ["pointerdown", "input", "blur"]) text.addEventListener(kind, () => delete text.dataset.untouched);
       text.addEventListener("input", () => { if (line.skip && text.value.trim()) keep.checked = false; changed(); });
       keep.addEventListener("change", changed);
       row.classList.toggle("skip", line.skip);
@@ -568,11 +571,11 @@ function openMenu(open) {
 menu.addEventListener("click", () => openMenu(menuLinks.hidden));
 menuLinks.addEventListener("click", () => phone.matches && openMenu(false));
 document.addEventListener("click", (event) => phone.matches && !event.target.closest(".group-nav") && openMenu(false));
-// Left and right arrows turn the pages in Review, like its two buttons. While typing, they move the cursor.
+// Left and right arrows turn the pages in Review, like its two buttons. In a text you clicked or typed in, they move the cursor.
 document.addEventListener("keydown", (event) => {
   const name = { ArrowLeft: "Previous page", ArrowRight: "Next page" }[event.key];
   if (!name || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-  if (event.target.closest("textarea, select, input:not([type=checkbox]), dialog")) return;
+  if (event.target.closest("textarea:not([data-untouched]), select:not(.pager *), input:not([type=checkbox]), dialog")) return;
   const button = document.querySelector(`.pager [aria-label="${name}"]`);
   if (button) { event.preventDefault(); button.click(); }
 });
