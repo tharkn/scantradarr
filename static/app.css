@@ -137,6 +137,8 @@ section > p.dim { margin-bottom: 10px; }
 .line .under label { margin: 0; }
 .under select { width: auto; max-width: 100%; padding: 4px 8px; }
 .under input:not([type=checkbox]) { flex: 1; min-width: 0; padding: 5px 8px; }
+.retry { margin-top: 6px; font-size: 13px; }
+.retry summary { width: max-content; cursor: pointer; color: var(--blue-text); }
 .retry .btn { flex: none; }
 .retry .hint { margin-top: 4px; font-size: 12px; }
 .warning { margin-top: 6px; font-size: 13px; color: var(--orange); }

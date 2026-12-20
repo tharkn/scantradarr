@@ -490,21 +490,22 @@ async function reviewScreen(path, number, asked) {
     }
   }
 
-  /* A line that differs from the glossary can be asked again, with a note. The answer only fills the field. */
+  /* Any line can be asked again, with a note; open already where it differs from the glossary. The answer only fills the field. */
   function again(line, field, changed) {
     const note = h("input", { "aria-label": "Note for Claude", placeholder: "Note for Claude (optional)", maxlength: "500", onkeydown: (event) => { if (event.key === "Enter") button.click(); } });
     const result = h("p.hint", { role: "status" }, "Uses your Claude plan.");
     const button = h("button.btn.small", { onclick: attempt(async () => {
-      button.textContent = "Asking Claude";
+      button.textContent = "Asking";
       try {
         const answer = await api("/api/review/retranslate", "POST", { path, line: line.id, note: note.value });
         field().value = answer.text;
+        delete field().dataset.untouched;
         field().closest(".line").querySelector("[id^=skip-]").checked = false;
         changed();
         result.textContent = `${answer.warning ? `${answer.warning}. ` : ""}New translation filled in above. Save to use it.`;
-      } finally { button.textContent = "Translate again"; }
-    }) }, "Translate again");
-    return h("div.retry", {}, h("div.under", {}, note, button), result);
+      } finally { button.textContent = "Ask Claude"; }
+    }) }, "Ask Claude");
+    return h("details.retry", { open: line.glossary }, h("summary", {}, "Translate again"), h("div.under", {}, note, button), result);
   }
 
   function draw() {
@@ -523,21 +524,19 @@ async function reviewScreen(path, number, asked) {
       const small = h("input", { type: "checkbox", id: `small-${line.id}` });
       const turn = h("select", { id: `turn-${line.id}` }, [[0, "Horizontal"], [90, "Vertical, reads upwards"], [-90, "Vertical, reads downwards"]].map(([value, name]) => h("option", { value: String(value) }, name)));
       text.value = line.text; keep.checked = line.skip; small.checked = line.small; turn.value = String(line.turn);
-      const choices = line.tight || line.small || line.turn !== 0; // never 0: h() would print it
       const row = h("div.line", { "data-line": line.id, onfocusin: () => on !== line.id && choose(line.id, "list") },
         h("label", { for: text.id }, line.en), text,
         h("div.under", {}, keep, h("label", { for: keep.id }, "Leave in English")),
-        choices && h("div.under", {}, small, h("label", { for: small.id }, "Allow smaller lettering")),
-        choices && h("div.under", {}, h("label", { for: turn.id }, "Text direction"), turn),
+        h("div.under", {}, small, h("label", { for: small.id }, "Smaller lettering")),
+        h("div.under", {}, h("label", { for: turn.id }, "Text direction"), turn),
         line.warning && h("p.warning", {}, line.warning, h("button.btn.small", { onclick: attempt(async () => {
           await linesAreFine(path, [line.id]);
           line.warning = null;
           row.querySelector(".warning").remove();
-          row.querySelector(".retry")?.remove();
           text.focus();
           showChecks(await api("/api/attention"));
         }) }, "It's fine")),
-        line.glossary && again(line, () => text, () => changed()));
+        again(line, () => text, () => changed()));
       const changed = () => {
         row.classList.toggle("skip", keep.checked);
         if (text.value.trim() === line.text && keep.checked === line.skip && small.checked === line.small && Number(turn.value) === line.turn) delete edits[line.id];

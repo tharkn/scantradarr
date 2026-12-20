@@ -508,9 +508,7 @@ def test_smaller_lettering_is_a_choice_per_line(client, done):
         return client.get("/api/review", params={"path": done}).json()["pages"][0]["lines"][0]
     def save(small, turn=0):
         return client.put("/api/review", json={"path": done, "page": "001.jpg", "lines": {"001-1": {"text": "Salut", "skip": False, "small": small, "turn": turn}}})
-    assert not line()["tight"] and not line()["small"]
-    mark(client, "fit", {"001-1": "Salut"})
-    assert line()["tight"]
+    assert not line()["small"] and line()["turn"] == 0
     assert save(True).status_code == 200 and line()["small"]
     assert client.web.T.load_lettering("A - Ch. 0001", "fr") == {"001-1": {"small": True, "turn": 0}}
     save(False, -90)
@@ -520,19 +518,24 @@ def test_smaller_lettering_is_a_choice_per_line(client, done):
     assert client.web.T.load_lettering("A - Ch. 0001", "fr") == {}
 
 
-def test_allowed_lines_may_go_below_the_usual_size(load, monkeypatch):
+def test_smaller_lettering(load, monkeypatch):
     import numpy as np
-    T, asked = load(SCANTRADARR_NO_LOGIN="1").T, []
+    T, asked, fits = load(SCANTRADARR_NO_LOGIN="1").T, [], [True]
     def layout(text, block, allowed, largest, lang, smallest=13, face=None):
-        asked.append(smallest)
-        return smallest, ["x"], 20, 10, 9, True
+        asked.append((largest, smallest))
+        return (30 if len(asked) % 2 else largest), ["x"], 20, 10, 9, fits[0]
     monkeypatch.setattr(T, "layout", layout)
-    monkeypatch.setattr(T, "free_space", lambda *_: None)
+    monkeypatch.setattr(T, "free_space", lambda *_: np.ones((90, 60), np.uint8))
     page = np.full((90, 60, 3), 255, np.uint8)
     block = {"id": "1", "box": [5, 5, 50, 40], "bubble": [1, 1, 55, 45], "text": "Hi", "lines": [[5, 5, 50, 30]]}
-    for options in ({}, {"1": {"small": True, "turn": 0}}):
-        T.letter(page, [block], {"1": {"text": "Salut", "skip": False}}, None, "fr", options)
-    assert asked == [13, 8]
+    def letter(small):
+        asked.clear()
+        T.letter(page, [block], {"1": {"text": "Salut", "skip": False}}, None, "fr", {"1": {"small": small, "turn": 0}})
+        return asked[1:]
+    assert letter(False) == []
+    assert letter(True) == [(24, 8)], "a line that fits gets a fifth smaller"
+    fits[0] = False
+    assert letter(True) == [(13, 8)], "a line too long gets as small as it needs"
 
 
 def test_a_line_can_be_turned(load):

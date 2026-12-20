@@ -79,12 +79,12 @@ This page lists what needs your eyes, with a count in the menu:
 - lines that don't use the word of the glossary. Many are fine: "ten days" is not the power called Ten;
 - files that failed, and a queue stopped by an error.
 
-**Correct** opens the line in Review. There, a line that was too long has two more choices, applied when you save:
-**Allow smaller lettering**, down to 8 px instead of 13, and **Text direction**, to letter it vertically like text
-that was vertical in the original. **It's fine** takes it off the list, until its text or its glossary term changes.
+**Correct** opens the line in Review. There, every line has two more choices, applied when you save: **Smaller lettering**, a fifth smaller, or for a line
+that was too long, as small as it needs, down to 8 px instead of 13; and **Text direction**, to letter it vertically like
+text that was vertical in the original. **It's fine** takes it off the list, until its text or its glossary term changes.
 
-In Review, a line that differs from the glossary can also be asked again: write a note if you like ("Ten is the number
-here") and choose **Translate again**. Claude's answer fills the text, and is only used when you save. It uses your plan.
+In Review, any line can be asked again: open **Translate again**, write a note if you like ("Ten is the number
+here") and choose **Ask Claude**. It is open already on lines that differ from the glossary. Claude's answer fills the text, and is only used when you save. It uses your plan.
 
 ## Glossaries
 

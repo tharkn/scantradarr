@@ -65,7 +65,7 @@ CONFIG = Path(os.environ.get("SCANTRADARR_CONFIG") or DATA / "config.yaml")
 DB = db.Database(DATA, CONFIG)
 FONT = HERE / "fonts" / "ComicNeue-Bold.ttf"
 LOUD = HERE / "fonts" / "Bangers-Regular.ttf"  # shouts and skill names
-SMALLEST, ALLOWED_SMALLEST = 13, 8  # px; the second only for lines the user allows
+SMALLEST, ALLOWED_SMALLEST = 13, 8  # px; the second only for lines the user wants smaller
 IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".avif"}
 NBSP = "\u00a0"
 PLAN_LIMIT = 75  # exit code: the Claude plan is used up for now, run again later
@@ -948,11 +948,13 @@ def letter(page, blocks, translation, model, lang, options={}):
         largest = int(np.clip(np.median(heights) * 1.15, 18, 60))
         face = LOUD if is_loud(block["text"], block["lines"], usual) else FONT
         text = typography(translation[block["id"]]["text"], lang)
-        smallest = ALLOWED_SMALLEST if mine.get("small") else SMALLEST
-        size, lines, cx, top, step, ok = layout(text, block, allowed, largest, lang, smallest, face)
+        size, lines, cx, top, step, ok = layout(text, block, allowed, largest, lang, face=face)
         if face == LOUD and size < 24:  # too dense to read that small
             face = FONT
-            size, lines, cx, top, step, ok = layout(text, block, allowed, largest, lang, smallest)
+            size, lines, cx, top, step, ok = layout(text, block, allowed, largest, lang)
+        if mine.get("small"):  # a fifth smaller than usual, or for a line too long, as small as it needs
+            largest = max(ALLOWED_SMALLEST, int(size * 0.8)) if ok else SMALLEST
+            size, lines, cx, top, step, ok = layout(text, block, allowed, largest, lang, ALLOWED_SMALLEST, face)
         if not ok:
             tight.append(block["id"])
         font = ImageFont.truetype(str(face), size)

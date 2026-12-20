@@ -647,9 +647,7 @@ def review(rel):
                 {"id": b["id"], "box": b["box"], "en": b["text"], "warning": odd.get(b["id"]), "glossary": b["id"] in off_glossary,
                  "text": translation.get(b["id"], {}).get("text", ""),
                  "skip": translation.get(b["id"], {}).get("skip", True),
-                 # "tight": was too long with the usual lettering, so other choices are offered
-                 **options.get(b["id"], {"small": False, "turn": 0}),
-                 "tight": (b["id"], "fit") in checks} for b in analysis.get(name, [])]}
+                 **options.get(b["id"], {"small": False, "turn": 0})} for b in analysis.get(name, [])]}
                 for name in chapter.names]}
 
 
