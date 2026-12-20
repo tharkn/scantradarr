@@ -489,6 +489,54 @@ def test_a_correction_settles_it(client, done):
     assert flagged(client) == {"001-1": ["fit"]}, "unless the new text is too long as well"
 
 
+def test_smaller_lettering_is_a_choice_per_line(client, done):
+    def line():
+        return client.get("/api/review", params={"path": done}).json()["pages"][0]["lines"][0]
+    def save(small, turn=0):
+        return client.put("/api/review", json={"path": done, "page": "001.jpg", "lines": {"001-1": {"text": "Salut", "skip": False, "small": small, "turn": turn}}})
+    assert not line()["tight"] and not line()["small"]
+    mark(client, "fit", {"001-1": "Salut"})
+    assert line()["tight"]
+    assert save(True).status_code == 200 and line()["small"]
+    assert client.web.T.load_lettering("A - Ch. 0001", "fr") == {"001-1": {"small": True, "turn": 0}}
+    save(False, -90)
+    assert not line()["small"] and line()["turn"] == -90
+    assert save(False, 45).status_code == 422 and line()["turn"] == -90
+    save(False)
+    assert client.web.T.load_lettering("A - Ch. 0001", "fr") == {}
+
+
+def test_allowed_lines_may_go_below_the_usual_size(load, monkeypatch):
+    import numpy as np
+    T, asked = load(SCANTRADARR_NO_LOGIN="1").T, []
+    def layout(text, block, allowed, largest, lang, smallest=13, face=None):
+        asked.append(smallest)
+        return smallest, ["x"], 20, 10, 9, True
+    monkeypatch.setattr(T, "layout", layout)
+    monkeypatch.setattr(T, "free_space", lambda *_: None)
+    page = np.full((90, 60, 3), 255, np.uint8)
+    block = {"id": "1", "box": [5, 5, 50, 40], "bubble": [1, 1, 55, 45], "text": "Hi", "lines": [[5, 5, 50, 30]]}
+    for options in ({}, {"1": {"small": True, "turn": 0}}):
+        T.letter(page, [block], {"1": {"text": "Salut", "skip": False}}, None, "fr", options)
+    assert asked == [13, 8]
+
+
+def test_a_line_can_be_turned(load):
+    import numpy as np
+    T = load(SCANTRADARR_NO_LOGIN="1").T
+    page = np.full((500, 200, 3), 255, np.uint8)
+    block = {"id": "1", "box": [80, 80, 120, 420], "bubble": [50, 40, 150, 460], "text": "HI", "lines": [[88, 80, 112, 420]]}
+    words = {"1": {"text": "Une phrase assez longue", "skip": False}}
+    for turn in (90, -90):  # the same as lettering flat on the page turned the other way, then turning it back
+        flat = {**block, **{key: T.turned(block[key], turn, 200, 500) for key in ("box", "bubble")},
+                "lines": [[0, 0, 0, 24]]}
+        there, _ = T.letter(np.rot90(page, -turn // 90).copy(), [flat], words, None, "fr")
+        image, tight = T.letter(page, [block], words, None, "fr", {"1": {"turn": turn}})
+        assert not tight and np.array_equal(np.asarray(image), np.rot90(np.asarray(there), turn // 90))
+        dark = np.asarray(image.convert("L")) < 128
+        assert np.ptp(np.where(dark)[0]) > 2 * np.ptp(np.where(dark)[1]), "written vertically"
+
+
 def test_failures_to_check(client, tmp_path):
     cbz(tmp_path / "lib/A/broken.cbz")
     client.post("/api/queue", json={"paths": ["A/broken.cbz"]})

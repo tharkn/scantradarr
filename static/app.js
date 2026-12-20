@@ -503,10 +503,15 @@ async function reviewScreen(path, number, asked) {
     }
     list.replaceChildren(...page.lines.map((line) => {
       const text = h("textarea", { id: `text-${line.id}`, rows: 1, lang: data.language }), keep = h("input", { type: "checkbox", id: `skip-${line.id}` });
-      text.value = line.text; keep.checked = line.skip;
+      const small = h("input", { type: "checkbox", id: `small-${line.id}` });
+      const turn = h("select", { id: `turn-${line.id}` }, [[0, "Horizontal"], [90, "Vertical, reads upwards"], [-90, "Vertical, reads downwards"]].map(([value, name]) => h("option", { value: String(value) }, name)));
+      text.value = line.text; keep.checked = line.skip; small.checked = line.small; turn.value = String(line.turn);
+      const choices = line.tight || line.small || line.turn;
       const row = h("div.line", { "data-line": line.id, onfocusin: () => on !== line.id && choose(line.id, "list") },
         h("label", { for: text.id }, line.en), text,
         h("div.under", {}, keep, h("label", { for: keep.id }, "Leave in English")),
+        choices && h("div.under", {}, small, h("label", { for: small.id }, "Allow smaller lettering")),
+        choices && h("div.under", {}, h("label", { for: turn.id }, "Text direction"), turn),
         line.warning && h("p.warning", {}, line.warning, h("button.btn.small", { onclick: attempt(async () => {
           await linesAreFine(path, [line.id]);
           line.warning = null;
@@ -516,13 +521,15 @@ async function reviewScreen(path, number, asked) {
         }) }, "It's fine")));
       const changed = () => {
         row.classList.toggle("skip", keep.checked);
-        if (text.value.trim() === line.text && keep.checked === line.skip) delete edits[line.id];
-        else edits[line.id] = { text: text.value, skip: keep.checked };
+        if (text.value.trim() === line.text && keep.checked === line.skip && small.checked === line.small && Number(turn.value) === line.turn) delete edits[line.id];
+        else edits[line.id] = { text: text.value, skip: keep.checked, small: small.checked, turn: Number(turn.value) };
         save.disabled = !dirty();
       };
       for (const kind of ["pointerdown", "input", "blur"]) text.addEventListener(kind, () => delete text.dataset.untouched);
       text.addEventListener("input", () => { if (line.skip && text.value.trim()) keep.checked = false; changed(); });
       keep.addEventListener("change", changed);
+      small.addEventListener("change", changed);
+      turn.addEventListener("change", changed);
       row.classList.toggle("skip", line.skip);
       row.classList.toggle("on", line.id === on);
       return row;

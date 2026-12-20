@@ -28,6 +28,9 @@ TABLES = {
     # text is what it was about: when the line changes, the row no longer counts. fine is 1 once the user has accepted it.
     "checks": "file TEXT, language TEXT, block TEXT, kind TEXT, text TEXT NOT NULL, fine INTEGER NOT NULL, "
               "PRIMARY KEY (file, language, block, kind)",
+    # how the user wants a line lettered: small is 1 to let it go under the usual sizes, turn is 0, 90 or -90 degrees
+    "lettering": "file TEXT, language TEXT, block TEXT, small INTEGER NOT NULL, turn INTEGER NOT NULL, "
+                 "PRIMARY KEY (file, language, block)",
     "address": "series TEXT, language TEXT, pair TEXT, form TEXT NOT NULL, PRIMARY KEY (series, language, pair)",
 }
 LOCK = 7226872  # PostgreSQL: one writer at a time, as SQLite does by itself

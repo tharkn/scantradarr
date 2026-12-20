@@ -65,6 +65,7 @@ CONFIG = Path(os.environ.get("SCANTRADARR_CONFIG") or DATA / "config.yaml")
 DB = db.Database(DATA, CONFIG)
 FONT = HERE / "fonts" / "ComicNeue-Bold.ttf"
 LOUD = HERE / "fonts" / "Bangers-Regular.ttf"  # shouts and skill names
+SMALLEST, ALLOWED_SMALLEST = 13, 8  # px; the second only for lines the user allows
 IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".avif"}
 NBSP = "\u00a0"
 PLAN_LIMIT = 75  # exit code: the Claude plan is used up for now, run again later
@@ -772,7 +773,7 @@ def hyphenated(text, lang):
                 yield text[:cut] + "\x01" + text[cut:]
 
 
-def layout(text, block, allowed, largest, lang, smallest=13, face=FONT):
+def layout(text, block, allowed, largest, lang, smallest=SMALLEST, face=FONT):
     """Biggest lettering that fits; splits words only when that clearly helps."""
     best = place(text, block, allowed, largest, smallest, face)
     hyphens = re.sub(r"(?<=\w{3})-(?=\w)", "-\x00", text)
@@ -850,7 +851,13 @@ def typography(text, lang):
     return re.sub(r"(^|\n)… ", r"\1…", text)
 
 
-def letter(page, blocks, translation, model, lang):
+def turned(box, turn, width, height):
+    """Where a box of the page is once the page is turned the other way, so that text can be laid out flat."""
+    x1, y1, x2, y2 = box
+    return [height - y2, x1, height - y1, x2] if turn == 90 else [y1, width - x2, y2, width - x1]
+
+
+def letter(page, blocks, translation, model, lang, options={}):
     """Erase and redraw one page. Returns (image, ids that did not fit)."""
     blocks = copy.deepcopy(blocks)
     todo = [b for b in blocks if not translation.get(b["id"], {"skip": True})["skip"]
@@ -894,23 +901,38 @@ def letter(page, blocks, translation, model, lang):
     for block in todo:
         others = [b["box"] for b in blocks if b is not block]
         allowed = free_space(page, block, block["colour"], others)
+        mine = options.get(block["id"], {})
+        turn = mine.get("turn", 0)  # 90: reads from bottom to top, -90: from top to bottom
+        if turn:  # lay the line out on a turned copy of the page, then turn the lettering back
+            height, width = allowed.shape
+            allowed = np.ascontiguousarray(np.rot90(allowed, -turn // 90))
+            block = {**block, "box": turned(block["box"], turn, width, height),
+                     "bubble": block["bubble"] and turned(block["bubble"], turn, width, height),
+                     # the short side of a line is the height of its letters, whichever way the original reads
+                     "lines": [[0, 0, 0, min(x2 - x1, y2 - y1)] for x1, y1, x2, y2 in block["lines"]]}
         heights = [l[3] - l[1] for l in block["lines"]] or [24]
         largest = int(np.clip(np.median(heights) * 1.15, 18, 60))
         face = LOUD if is_loud(block["text"], block["lines"], usual) else FONT
         text = typography(translation[block["id"]]["text"], lang)
-        size, lines, cx, top, step, ok = layout(text, block, allowed, largest, lang, face=face)
+        smallest = ALLOWED_SMALLEST if mine.get("small") else SMALLEST
+        size, lines, cx, top, step, ok = layout(text, block, allowed, largest, lang, smallest, face)
         if face == LOUD and size < 24:  # too dense to read that small
             face = FONT
-            size, lines, cx, top, step, ok = layout(text, block, allowed, largest, lang)
+            size, lines, cx, top, step, ok = layout(text, block, allowed, largest, lang, smallest)
         if not ok:
             tight.append(block["id"])
         font = ImageFont.truetype(str(face), size)
         dark = block["colour"].mean() < 128
         fill, edge = ("white", "black") if dark else ("black", "white")
         stroke = 0 if block["flat"] and ok else max(2, size // 9)
+        layer = Image.new("RGBA", (allowed.shape[1], allowed.shape[0])) if turn else None
+        pen = ImageDraw.Draw(layer) if turn else draw
         for i, line in enumerate(lines):
-            draw.text((cx, top + (i + 0.5) * step), line, font=font, fill=fill, anchor="mm",
-                      stroke_width=stroke, stroke_fill=edge)
+            pen.text((cx, top + (i + 0.5) * step), line, font=font, fill=fill, anchor="mm",
+                     stroke_width=stroke, stroke_fill=edge)
+        if turn:
+            layer = layer.rotate(turn, expand=True)
+            image.paste(layer, (0, 0), layer)
     return image, tight
 
 
@@ -972,6 +994,21 @@ def load_pages(file):
     with DB.reading() as run:
         return {page: json.loads(blocks) for page, blocks in
                 run("SELECT page, blocks FROM pages WHERE file = ? ORDER BY position", (file,))}
+
+
+def load_lettering(file, lang):
+    """{block id: {small, turn}} for the lines the user has set."""
+    with DB.reading() as run:
+        return {key: {"small": bool(small), "turn": turn} for key, small, turn in
+                run("SELECT block, small, turn FROM lettering WHERE file = ? AND language = ?", (file, lang))}
+
+
+def set_lettering(file, lang, lines):
+    """{block id: {small, turn}, or None for the usual lettering}"""
+    with DB.writing() as run:
+        run.many("DELETE FROM lettering WHERE file = ? AND language = ? AND block = ?", [(file, lang, k) for k in lines])
+        run.many("INSERT INTO lettering (file, language, block, small, turn) VALUES (?, ?, ?, ?, ?)",
+                 [(file, lang, k, int(v["small"]), v["turn"]) for k, v in lines.items() if v and (v["small"] or v["turn"])])
 
 
 def load_lines(file, lang):
@@ -1087,7 +1124,8 @@ def translate_chapter(path, output, model, net, lang, redo=False, series=None):
     if redo:
         translation = {}
         with DB.writing() as run:
-            run("DELETE FROM checks WHERE file = ? AND language = ?", (chapter.path.stem, lang))
+            for table in ("checks", "lettering"):
+                run(f"DELETE FROM {table} WHERE file = ? AND language = ?", (chapter.path.stem, lang))
         if not chapter.in_other_languages(lang):  # the reading is shared: their lines point into it
             analysis = {}
     total = len(chapter.names)
@@ -1156,6 +1194,7 @@ def write(chapter, output, source, names, net, lang, tick):
     """Write the output: `names` lettered from the original, everything else copied from source."""
     analysis, translation = chapter.analysis, chapter.translation(lang)
     changed, tight, done = 0, [], 0
+    options = load_lettering(chapter.path.stem, lang)
     output.parent.mkdir(parents=True, exist_ok=True)
     partial = output.with_name(output.name + ".part")
     try:
@@ -1163,8 +1202,8 @@ def write(chapter, output, source, names, net, lang, tick):
             for name in chapter.files:
                 data = None
                 if name in names:
-                    image, small = letter(chapter.page(name), analysis.get(name, []), translation, net, lang)
-                    tight += small
+                    image, too_long = letter(chapter.page(name), analysis.get(name, []), translation, net, lang, options)
+                    tight += too_long
                     if image:
                         buffer = io.BytesIO()
                         kind = {".png": "PNG", ".webp": "WEBP", ".avif": "AVIF"}.get(Path(name).suffix.lower(), "JPEG")

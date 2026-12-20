@@ -637,6 +637,7 @@ def review(rel):
         raise HTTPException(404, "This file has not been translated yet.")
     with T.DB.reading() as run:
         checks = checks_of(run, chapter.path.stem, lang)
+    options = T.load_lettering(chapter.path.stem, lang)
     odd = {key: ". ".join(p["message"] for p in found) for key, found in
            problems(translation, T.Glossary(series, lang).data["terms"], checks).items()}
     return {"path": rel, "label": describe(rel)[0], "series": series, "language": lang,
@@ -644,7 +645,10 @@ def review(rel):
             "pages": [{"name": name, "lines": [
                 {"id": b["id"], "box": b["box"], "en": b["text"], "warning": odd.get(b["id"]),
                  "text": translation.get(b["id"], {}).get("text", ""),
-                 "skip": translation.get(b["id"], {}).get("skip", True)} for b in analysis.get(name, [])]}
+                 "skip": translation.get(b["id"], {}).get("skip", True),
+                 # "tight": was too long with the usual lettering, so other choices are offered
+                 **options.get(b["id"], {"small": False, "turn": 0}),
+                 "tight": (b["id"], "fit") in checks} for b in analysis.get(name, [])]}
                 for name in chapter.names]}
 
 
@@ -657,12 +661,17 @@ def correct(rel, page, lines):
         known = {b["id"]: b for b in chapter.analysis.get(page, [])}
         if not lines or any(key not in known for key in lines):
             raise HTTPException(404, "This line does not exist any more. Reload the page.")
+        if any(line.get("turn", 0) not in (0, 90, -90) for line in lines.values()):
+            raise HTTPException(422, "Text can be turned by a quarter, one way or the other.")
         translation = chapter.translation(lang)
         before = json.loads(json.dumps(translation))
         for key, line in lines.items():
             text = str(line.get("text", "")).strip()
             translation[key] = {"en": known[key]["text"], "text": text, "skip": bool(line.get("skip")) or not text}
         chapter.save(lang, translation)
+        options = T.load_lettering(chapter.path.stem, lang)
+        T.set_lettering(chapter.path.stem, lang, {key: {"small": bool(line.get("small")), "turn": int(line.get("turn", 0))}
+                                                  for key, line in lines.items()})
         env = {**os.environ}
         if queue.process:
             env["SCANTRADARR_CPU"] = "1"  # leave the graphics memory to the translation that is running
@@ -674,6 +683,7 @@ def correct(rel, page, lines):
             problem = "it took more than 5 minutes"
         if problem:
             chapter.save(lang, before)
+            T.set_lettering(chapter.path.stem, lang, {key: options.get(key) for key in lines})
             raise HTTPException(500, f"The page could not be redrawn, so nothing was changed: {problem}")
 
 
