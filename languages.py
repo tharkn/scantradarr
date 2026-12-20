@@ -9,6 +9,11 @@ hyphens  pyphen dictionary
 words    common words, without accents, to recognise files already in that language
 """
 
+# Languages that can be chosen in Settings but are not supported yet: nothing is translated into them. To support one, move
+# it to LANGUAGES with the fields above.
+PLANNED = {"es": "Spanish", "pt": "Portuguese", "it": "Italian", "de": "German", "nl": "Dutch", "pl": "Polish",
+           "ru": "Russian", "tr": "Turkish", "id": "Indonesian", "vi": "Vietnamese", "ar": "Arabic"}
+
 ENGLISH = set("the you is are was were to of and that what it this my your have has with not for be we he "
               "she they his her from but will can do just all if there".split())
 

@@ -12,6 +12,7 @@ from ruamel.yaml.error import YAMLError
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
 TEXTS = ("library", "translated", "language", "models_url")
+LISTS = ("languages",)
 POSTGRES = {"host": None, "port": 5432, "database": "scantradarr", "user": "scantradarr", "password": None}
 AUTOMATIC = {"enabled": False, "from": "01:00", "until": "07:00", "files": 10, "series": "chosen"}
 SERIES = ("language", "automatic")
@@ -28,6 +29,10 @@ translated:
 
 # Language to translate into. Only fr is supported for now.
 language:
+
+# Languages you want, as a list: - fr, then - es on the next line. Only fr is supported for now: the others are kept
+# for later, and nothing is translated into them. Without this, only the language above.
+languages:
 
 # Where the models are downloaded from.
 models_url:
@@ -97,8 +102,11 @@ def read(path):
             check_automatic(path, value)
         elif key == "postgres":
             check_postgres(path, value)
+        elif key in LISTS:
+            if value is not None and not (isinstance(value, list) and all(isinstance(v, str) for v in value)):
+                raise ConfigError(f"{path}: {key} is a list, one item per line after a dash, as - fr")
         elif key not in TEXTS:
-            raise ConfigError(f"{path}: unknown setting {key}. Settings: {', '.join(TEXTS)}, postgres, automatic, series.")
+            raise ConfigError(f"{path}: unknown setting {key}. Settings: {', '.join(TEXTS + LISTS)}, postgres, automatic, series.")
         elif value is not None and not isinstance(value, str):
             raise ConfigError(f"{path}: {key} must be text. Put it between quotes.")
     return data
@@ -176,7 +184,8 @@ def load(path):
     data = read(path)
     series = {str(name): {k: v[k] for k in SERIES if v.get(k) not in (None, "")}
               for name, v in (data.get("series") or {}).items() if v}
-    return {key: str(data[key]) for key in TEXTS if data.get(key)}, series
+    return {**{key: str(data[key]) for key in TEXTS if data.get(key)},
+            **{key: [str(v) for v in data[key]] for key in LISTS if data.get(key)}}, series
 
 
 def write(path, data):
@@ -200,7 +209,7 @@ def write(path, data):
 def create(path, values, series):
     data = yaml().load(TEMPLATE)
     for key, value in values.items():
-        data[key] = DoubleQuotedScalarString(value)
+        data[key] = [DoubleQuotedScalarString(v) for v in value] if isinstance(value, list) else DoubleQuotedScalarString(value)
     write(path, data)
     update(path, {}, {}, {}, series)
 
@@ -219,7 +228,7 @@ def update(path, old, new, old_series, new_series):
     data = read(path)
     for key, value in new.items():
         if old.get(key) != value:
-            data[key] = DoubleQuotedScalarString(value)
+            data[key] = [DoubleQuotedScalarString(v) for v in value] if isinstance(value, list) else DoubleQuotedScalarString(value)
     for name in old_series.keys() | new_series.keys():
         before, after = old_series.get(name, {}), new_series.get(name, {})
         if before == after:

@@ -493,6 +493,29 @@ def test_failed_redraw_changes_nothing(client, done, tmp_path):
     assert before and chapter.translation("fr") == before
 
 
+def test_the_glossary_of_all_series_joins_the_series_one(client, done):
+    T = client.web.T
+    assert client.patch("/api/glossary/shared?language=xx", json={"terms": {"a": "b"}}).status_code == 404
+    shared = client.patch("/api/glossary/shared", json={"terms": {"Hero": "Brave", "Mana": "Mana"}, "address": {"X -> Y": "vous"},
+                                                       "notes": ["Keep it short."]}).json()
+    assert shared["terms"] == {"Hero": "Brave", "Mana": "Mana"} and shared["shared"]["terms"] == {}, "its own, nothing above it"
+    assert client.patch("/api/glossary/shared", json={"address": {"X -> Y": "du"}}).status_code == 422
+    own = client.get("/api/glossary?series=A").json()
+    assert own["terms"] == {"Hero": "Héros"} and own["shared"]["terms"] == {"Hero": "Brave", "Mana": "Mana"}, "kept apart"
+    book = T.Glossary("A", "fr")
+    assert book.merged()["terms"] == {"Hero": "Héros", "Mana": "Mana"}, "the series wins"
+    assert book.merged()["address"] == {"X -> Y": "vous"} and book.merged()["notes"] == ["Keep it short."]
+    assert "Mana" in book.prompt() and "Keep it short." in book.prompt() and "Brave" not in book.prompt()
+    book.add({"terms": [{"en": "mana", "text": "mana"}, {"en": "Sword", "text": "Épée"}], "address": [{"speaker": "X", "listener": "Y", "form": "tu"}]}, "ch2")
+    assert T.Glossary("A", "fr").data["terms"] == {"Hero": "Héros", "Sword": "Épée"}, "what all series have is not learned again"
+    assert T.Glossary("A", "fr").data["address"] == {}
+    assert T.Glossary("B", "fr").merged()["terms"] == {"Hero": "Brave", "Mana": "Mana"}, "other series follow it"
+    client.patch("/api/glossary/shared", json={"terms": {"Sword": "Glaive"}})
+    odd = book.check({"1": {"en": "A Mana potion", "text": "Une potion", "skip": False}})
+    assert [(en, text) for _, en, text, _ in odd] == [("Mana", "Mana")], "its terms are checked too"
+    assert client.get("/api/glossary/shared").json()["terms"] == {"Hero": "Brave", "Mana": "Mana", "Sword": "Glaive"}
+
+
 def test_glossary_edits_merge_with_a_running_translation(client, done, tmp_path):
     T = client.web.T
     running = T.Glossary("A", "fr")  # loaded before the edit
@@ -790,6 +813,25 @@ def test_change_folders(load, tmp_path):
         until(lambda: state(c, "B/B - Ch. 0001.cbz") == "done")
         assert (tmp_path / "new/tree/mangas_fr/B/B - Ch. 0001.cbz").is_file()
     assert load(SCANTRADARR_NO_LOGIN="1").LIBRARY == tmp_path / "other", "kept after a restart"
+
+
+def test_languages_can_be_checked_but_only_french_works(load, tmp_path):
+    web = load(SCANTRADARR_NO_LOGIN="1")
+    with TestClient(web.app) as c:
+        known = c.get("/api/languages").json()
+        assert list(known["languages"]) == ["fr"] and known["planned"]["es"] == "Spanish" and known["wanted"] == ["fr"]
+        body = {k: c.get("/api/settings").json()[k] for k in ("library", "out", "language")}
+        for languages, why in ((["es"], "supported"), (["fr", "xx"], "Unknown"), ([], "supported")):
+            reply = c.put("/api/settings", json={**body, "languages": languages})
+            assert reply.status_code == 422 and why in reply.json()["detail"], languages
+        assert c.get("/api/settings").json()["languages"] == ["fr"]
+        reply = c.put("/api/settings", json={**body, "languages": ["es", "fr", "de"]})
+        assert reply.status_code == 200 and reply.json()["languages"] == ["fr", "es", "de"], "the default first"
+        assert c.get("/api/languages").json()["wanted"] == ["fr", "es", "de"]
+        assert list(c.get("/api/languages").json()["languages"]) == ["fr"], "nothing else can be translated into"
+        assert c.put("/api/settings", json=body).json()["languages"] == ["fr", "es", "de"], "left out: kept"
+    assert "- es" in (tmp_path / "data" / "config.yaml").read_text()
+    assert load(SCANTRADARR_NO_LOGIN="1").WANTED == ["fr", "es", "de"], "kept after a restart"
 
 
 def test_bad_folders_are_refused(client, tmp_path):

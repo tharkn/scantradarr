@@ -51,7 +51,7 @@ import config
 import db
 import metrics
 import model_files
-from languages import ENGLISH, LANGUAGES
+from languages import ENGLISH, LANGUAGES, PLANNED
 
 try:  # macOS reads text with Apple Vision, anything else with RapidOCR
     import Vision
@@ -471,23 +471,41 @@ def plain(text):
     return re.sub(r"[\s-]+", " ", "".join(c for c in text if not unicodedata.combining(c))).strip()
 
 
+SHARED = ""  # in the series column: the glossary every series of that language also follows
+
+
 class Glossary:
     """One series in one language: terms {English: translation}, address {"A -> B": "tu"}, notes [free text],
-    chapters [files it has learned from]."""
+    chapters [files it has learned from]. `data` is the series' own. `shared` is the glossary of all series, with the same
+    fields, and merged() the two together: the series wins where it has the same term or pair. Glossary(SHARED, lang) is
+    the shared one itself."""
 
     def __init__(self, series, lang):
         self.series, self.lang = series.strip(), lang
         with DB.reading() as run:
             self.load(run)
 
-    def load(self, run):
+    def read(self, run, series):
         mine = " WHERE series = ? AND language = ?"
-        key = (self.series, self.lang)
+        key = (series, self.lang)
         head = run("SELECT notes, chapters FROM glossaries" + mine, key)
         notes, chapters = map(json.loads, head[0]) if head else ([], [])
         terms = sorted(run("SELECT en, text FROM terms" + mine, key), key=lambda t: plain(t[0]))
-        self.data = {"series": self.series, "notes": notes, "chapters": chapters, "terms": dict(terms),
-                     "address": dict(run("SELECT pair, form FROM address" + mine + " ORDER BY pair", key))}
+        return {"series": series, "notes": notes, "chapters": chapters, "terms": dict(terms),
+                "address": dict(run("SELECT pair, form FROM address" + mine + " ORDER BY pair", key))}
+
+    def load(self, run):
+        self.data = self.read(run, self.series)
+        self.shared = self.read(run, SHARED) if self.series != SHARED else {"notes": [], "terms": {}, "address": {}}
+
+    def merged(self):
+        """What a translation follows: the shared notes, terms and pairs, with the series' own over them."""
+        def join(field):
+            own = {plain(key) for key in self.data[field]}
+            return {key: value for key, value in self.shared[field].items() if plain(key) not in own} | self.data[field]
+        terms = join("terms")
+        return {"series": self.series, "notes": self.shared["notes"] + self.data["notes"], "address": join("address"),
+                "terms": dict(sorted(terms.items(), key=lambda t: plain(t[0])))}
 
     @contextlib.contextmanager
     def editing(self):
@@ -506,19 +524,20 @@ class Glossary:
         self.data["terms"] = dict(sorted(self.data["terms"].items(), key=lambda t: plain(t[0])))
 
     def prompt(self):
-        shown = {k: self.data[k] for k in ("series", "notes", "address", "terms")}
+        merged = self.merged()
+        shown = {k: merged[k] for k in ("series", "notes", "address", "terms")}
         return "Glossary:\n" + json.dumps(shown, ensure_ascii=False, indent=0)
 
     def add(self, found, chapter):
         with self.editing() as data:
             terms, address = data["terms"], data["address"]
-            known, before = {plain(t) for t in terms}, (len(terms), len(address))
+            known, before = {plain(t) for t in terms} | {plain(t) for t in self.shared["terms"]}, (len(terms), len(address))
             for term in found["terms"]:
                 en, text = term["en"].strip(), term["text"].strip()
                 if en and text and plain(en) not in known:
                     terms[en] = text
                     known.add(plain(en))
-            pairs = {plain(p) for p in address}
+            pairs = {plain(p) for p in address} | {plain(p) for p in self.shared["address"]}
             for a in found["address"]:
                 pair = f'{a["speaker"].strip()} -> {a["listener"].strip()}'
                 if plain(pair) not in pairs:
@@ -538,7 +557,7 @@ class Glossary:
 
     def check(self, translation):
         """Lines whose English has a glossary term but whose translation doesn't: [(id, en, term, line)]."""
-        return check_terms(self.data["terms"], translation)
+        return check_terms(self.merged()["terms"], translation)
 
 
 def check_terms(terms, translation):

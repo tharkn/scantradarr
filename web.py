@@ -69,11 +69,15 @@ def first(key, variable, default):
 LIBRARY = Path(first("library", "SCANTRADARR_LIBRARY", "/media/mangas")).resolve()
 OUT = Path(first("translated", "SCANTRADARR_OUT", "/media/mangas_translated")).resolve()  # see language_folder()
 LANGUAGE = first("language", "SCANTRADARR_LANGUAGE", "fr")
+WANTED = list(dict.fromkeys([LANGUAGE, *saved.get("languages", [])]))  # checked in Settings; only supported ones are used
 MODELS_URL = first("models_url", "SCANTRADARR_MODELS_URL", T.model_files.ADDRESS).rstrip("/")
 os.environ["SCANTRADARR_MODELS_URL"] = MODELS_URL  # for translate.py
 for code in (LANGUAGE, *SERIES_LANGUAGE.values()):
     if code not in T.LANGUAGES:
         sys.exit(f"Unknown language {code}. Supported: {', '.join(T.LANGUAGES)}")
+for code in WANTED:
+    if code not in T.LANGUAGES and code not in T.PLANNED:
+        sys.exit(f"Unknown language {code} under languages. Known: {', '.join(T.LANGUAGES | T.PLANNED)}")
 COMMAND = [sys.executable, str(HERE / "translate.py")]
 SESSION_HOURS = 12
 RETRY_MINUTES = 30  # after the Claude plan's limit was hit
@@ -602,7 +606,7 @@ def accept(rel, keys):
     original(rel)
     series, stem = Path(rel).parent.name, Path(rel).stem
     lang = language_of(series)
-    lines, terms = T.load_lines(stem, lang), T.Glossary(series, lang).data["terms"]
+    lines, terms = T.load_lines(stem, lang), T.Glossary(series, lang).merged()["terms"]
     with T.DB.writing() as run:
         found = problems(lines, terms, checks_of(run, stem, lang))
         for key in keys:
@@ -641,7 +645,7 @@ def review(rel):
     with T.DB.reading() as run:
         checks = checks_of(run, chapter.path.stem, lang)
     options = T.load_lettering(chapter.path.stem, lang)
-    found = problems(translation, T.Glossary(series, lang).data["terms"], checks)
+    found = problems(translation, T.Glossary(series, lang).merged()["terms"], checks)
     odd = {key: ". ".join(p["message"] for p in mine) for key, mine in found.items()}
     off_glossary = {key for key, mine in found.items() if any(p["kind"] == "glossary" for p in mine)}
     return {"path": rel, "label": describe(rel)[0], "series": series, "language": lang,
@@ -675,7 +679,7 @@ def suggest(rel, key, note):
             raise HTTPException(429, f"Claude plan limit: {limit}")
     finally:
         retranslating.release()
-    odd = T.check_terms(glossary.data["terms"], {key: {"en": lines[key]["en"], "text": text, "skip": False}})
+    odd = T.check_terms(glossary.merged()["terms"], {key: {"en": lines[key]["en"], "text": text, "skip": False}})
     return {"text": text, "warning": f"The glossary says {', '.join(f'{en} = {fr}' for _, en, fr, _ in odd)}" if odd else None}
 
 
@@ -734,14 +738,14 @@ def link_problem():
 def settings():
     return {"library": str(LIBRARY), "out": str(OUT), "library_missing": not LIBRARY.is_dir(),
             "out_missing": not language_folder(LANGUAGE).is_dir(), "warning": link_problem(),
-            "language": LANGUAGE, "models": MODELS_URL, "config": str(CONFIG), "automatic": AUTOMATIC,
+            "language": LANGUAGE, "languages": WANTED, "models": MODELS_URL, "config": str(CONFIG), "automatic": AUTOMATIC,
             "database": T.DB.where, "password_from_environment": bool(db.password_from_environment()),
             "postgres": T.DB.server and {**{k: v for k, v in T.DB.server.items() if k != "password"},
                                          "has_password": bool(T.DB.server["password"])}}
 
 
 def current():
-    return ({"library": str(LIBRARY), "translated": str(OUT), "language": LANGUAGE,
+    return ({"library": str(LIBRARY), "translated": str(OUT), "language": LANGUAGE, "languages": list(WANTED),
              "models_url": MODELS_URL},
             {name: {key: own[name] for key, own in (("language", SERIES_LANGUAGE), ("automatic", SERIES_AUTOMATIC)) if name in own}
              for name in SERIES_LANGUAGE.keys() | SERIES_AUTOMATIC.keys()})
@@ -1008,14 +1012,23 @@ def get_settings():
 
 @app.put("/api/settings")
 def put_settings(library: str = Body(), out: str = Body(), language: str = Body(),
-                 models: str | None = Body(None)):
-    global LANGUAGE, MODELS_URL
+                 models: str | None = Body(None), languages: list[str] | None = Body(None)):
+    global LANGUAGE, MODELS_URL, WANTED
     with config_lock:
         check_config()
         known_language(language)
+        if languages is None:
+            languages = WANTED
+        elif unknown := [c for c in languages if c not in T.LANGUAGES and c not in T.PLANNED]:
+            raise HTTPException(422, f"Unknown language: {', '.join(unknown)}.")
+        elif not any(c in T.LANGUAGES for c in languages):
+            raise HTTPException(422, f"Keep at least one supported language checked: {', '.join(l['name'] for l in T.LANGUAGES.values())}.")
+        elif language not in languages:
+            raise HTTPException(422, "The default language must be one of the checked ones.")
+        languages = list(dict.fromkeys([language, *languages]))
         address = MODELS_URL if models is None else check_models(models)
         change_folders(library, out, language)
-        LANGUAGE, MODELS_URL = language, address
+        LANGUAGE, MODELS_URL, WANTED = language, address, languages
         os.environ["SCANTRADARR_MODELS_URL"] = address
         save_settings()
     return settings()
@@ -1065,7 +1078,8 @@ def put_database(postgres: Server | None = Body(embed=True)):
 
 @app.get("/api/languages")
 def get_languages():
-    return {"default": LANGUAGE, "languages": {code: {"name": l["name"], "forms": l["forms"]} for code, l in T.LANGUAGES.items()}}
+    return {"default": LANGUAGE, "languages": {code: {"name": l["name"], "forms": l["forms"]} for code, l in T.LANGUAGES.items()},
+            "planned": T.PLANNED, "wanted": WANTED}
 
 
 @app.put("/api/series")
@@ -1252,17 +1266,41 @@ def glossary(series):
     return T.Glossary(series, language_of(series))
 
 
+def shown(book):
+    return {**book.data, "language": book.lang, "shared": {k: book.shared[k] for k in ("notes", "terms", "address")}}
+
+
 @app.get("/api/glossary")
 def get_glossary(series: str):
-    book = glossary(series)
-    return {**book.data, "language": book.lang}
+    return shown(glossary(series))
+
+
+@app.get("/api/glossary/shared")
+def get_shared_glossary(language: str | None = None):
+    return shown(shared_glossary(language))
+
+
+def shared_glossary(language):
+    """The glossary of all series, in one language: the default one unless another is asked for."""
+    if language is not None and language not in T.LANGUAGES:
+        raise HTTPException(404, "This language is not supported.")
+    return T.Glossary(T.SHARED, language or LANGUAGE)
+
+
+@app.patch("/api/glossary/shared")
+def patch_shared_glossary(language: str | None = None, terms: dict[str, str | None] = Body({}),
+                          address: dict[str, str | None] = Body({}), notes: list[str] | None = Body(None)):
+    return shown(change_glossary(shared_glossary(language), terms, address, notes))
 
 
 @app.patch("/api/glossary")
 def patch_glossary(series: str, terms: dict[str, str | None] = Body({}), address: dict[str, str | None] = Body({}),
                    notes: list[str] | None = Body(None)):
+    return shown(change_glossary(glossary(series), terms, address, notes))
+
+
+def change_glossary(book, terms, address, notes):
     """Only what changed (null deletes), so a running translation can add terms meanwhile."""
-    book = glossary(series)
     forms = T.LANGUAGES[book.lang]["forms"]
     if any(v is not None and v not in forms for v in address.values()):
         raise HTTPException(422, f"Choose {' or '.join(forms)}.")
@@ -1276,7 +1314,7 @@ def patch_glossary(series: str, terms: dict[str, str | None] = Body({}), address
                     data[field].pop(key, None)
         if notes is not None:
             data["notes"] = [n.strip() for n in notes if n.strip()]
-    return {**book.data, "language": book.lang}
+    return book
 
 
 app.mount("/", StaticFiles(directory=HERE / "static", html=True))

@@ -134,7 +134,8 @@ const pills = { waiting: ["In the queue", "gray"], running: ["Translating", "blu
 
 const languageName = (code) => langs.languages[code].name;
 const supported = () => `Only ${Object.values(langs.languages).map((l) => l.name).join(", ")} is supported for now.`;
-const languageOptions = (chosen) => Object.entries(langs.languages).map(([code, l]) => h("option", { value: code, selected: code === chosen }, l.name));
+// the supported languages that are checked in Settings, and the one a series has already
+const languageOptions = (chosen, wanted = langs.wanted) => Object.entries(langs.languages).filter(([code]) => code === chosen || wanted.includes(code)).map(([code, l]) => h("option", { value: code, selected: code === chosen }, l.name));
 
 function showCount(queue) {
   const open = queue.items.filter((i) => i.state === "waiting" || i.state === "running").length;
@@ -409,15 +410,29 @@ async function checkScreen() {
 
 // --------------------------------------------------------------- glossary
 
+/* name is a series, or null for the glossary that every series also follows. */
 async function glossaryScreen(name) {
-  const url = `/api/glossary?series=${q(name)}`, library = await api("/api/library"), top = banner(name, "glossary");
-  const series = library.find((s) => s.name === name);
-  if (!series) throw new Error("This series is not in the library any more.");
-  top.update(series);
+  const shared = name === null, url = shared ? `/api/glossary/shared?language=${langs.default}` : `/api/glossary?series=${q(name)}`;
+  let top = null;
+  if (!shared) {
+    const library = await api("/api/library"), series = library.find((s) => s.name === name);
+    if (!series) throw new Error("This series is not in the library any more.");
+    top = banner(name, "glossary");
+    top.update(series);
+  }
   let data = await api(url), filter = "";
   const language = languageName(data.language), forms = langs.languages[data.language].forms;
   const terms = h("tbody"), pairs = h("tbody"), total = h("h2");
   const change = async (body, message) => { data = await api(url, "PATCH", body); draw(); toast(message); };
+  const inherited = () => { // read only: what this series also follows
+    const { terms: all, address: pairs, notes: advice } = data.shared, mine = new Set(Object.keys(data.terms).map((t) => t.toLowerCase()));
+    if (!Object.keys(all).length && !Object.keys(pairs).length && !advice.length) return null;
+    return h("details.shared", {}, h("summary", {}, `Also followed: ${count(Object.keys(all).length, "term")}, ${count(advice.length, "style note")} from the glossary of all series`),
+      h("p.hint", {}, "A term or pair of the same name here replaces it. Edit them in ", h("a", { href: "#/settings/glossary" }, "the glossary of all series"), "."),
+      advice.map((n) => h("p.note", {}, n)),
+      h("table.files", {}, h("tbody", {}, Object.entries(all).map(([en, fr]) => h("tr", { class: mine.has(en.toLowerCase()) ? "replaced" : "" }, h("td", {}, en), h("td", {}, fr))))),
+      Object.keys(pairs).length > 0 && h("table.files", {}, h("tbody", {}, Object.entries(pairs).map(([pair, form]) => h("tr", {}, h("td", {}, pair.replace(" -> ", " to ")), h("td", {}, form))))));
+  };
 
   function draw() {
     total.textContent = count(Object.keys(data.terms).length, "term");
@@ -442,8 +457,10 @@ async function glossaryScreen(name) {
   notes.value = data.notes.join("\n\n");
   const search = h("input", { type: "search", placeholder: "Find a term", "aria-label": "Find a term", oninput: () => { filter = search.value.toLowerCase(); draw(); } });
 
-  screen("", [backToLibrary(), h("span.gap"), search], top.node, h("div.narrow", {},
-    h("p.hint", {}, `This glossary is for ${name} in ${language}. Every new translation follows it, and adds the names and terms it meets. Changing it doesn't touch files that are already translated: correct those in Review.`),
+  screen(shared ? "Settings" : "", [shared ? h("span.gap") : backToLibrary(), ...(shared ? [] : [h("span.gap")]), search], shared ? settingsTabs("glossary") : top.node, h("div.narrow", {},
+    h("p.hint", {}, shared ? `This glossary is followed by every series translated into ${language}, together with the glossary of each series. Names and terms that belong to one series go in its own glossary. Changing it doesn't touch files that are already translated: correct those in Review.`
+      : `This glossary is for ${name} in ${language}. Every new translation follows it, and adds the names and terms it meets. Changing it doesn't touch files that are already translated: correct those in Review.`),
+    !shared && inherited(),
     h("div.book", {},
       h("section", {}, h("h2", {}, "Style notes"), h("p.hint", {}, "Instructions for the translator, separated by an empty line."),
         notes, h("div.tools", {}, h("button.btn", { onclick: attempt(() => change({ notes: notes.value.split(/\n\s*\n/) }, "Notes saved")) }, "Save notes"))),
@@ -699,9 +716,23 @@ function databaseForm(saved) {
   return { card, changed };
 }
 
-async function settingsScreen() {
+const settingsPages = [["", "General"], ["schedule", "Schedule"], ["glossary", "Glossary"], ["database", "Database"]];
+
+/* The settings are in four subpages, each with its own save button. */
+function settingsTabs(page) {
+  return h("div.head", {}, h("div.tabs", {}, settingsPages.map(([key, name]) => h("a", { href: key ? `#/settings/${key}` : "#/settings", "aria-current": key === page && "page" }, name))));
+}
+
+async function settingsScreen(page) {
+  if (!settingsPages.some(([key]) => key === page)) throw new Error("This settings page does not exist.");
+  if (page === "glossary") return glossaryScreen(null);
   let [saved, found] = await Promise.all([api("/api/settings"), api("/api/library")]);
-  const database = databaseForm(saved), automatic = automaticForm(saved, found);
+  const database = page === "database" && databaseForm(saved), automatic = page === "schedule" && automaticForm(saved, found);
+  if (database || automatic) {
+    screen("Settings", [], settingsTabs(page), h("div.narrow", {}, (database || automatic).card));
+    dirty = () => (database || automatic).changed();
+    return;
+  }
   const field = (id, label, hint, picked = (path) => path) => {
     const input = h("input", { id, type: "text", spellcheck: "false", autocomplete: "off", oninput: () => update() }), note = h("p.warning");
     input.value = saved[id];
@@ -718,9 +749,20 @@ async function settingsScreen() {
   const example = h("p.hint");
   const models = h("input", { id: "models", type: "text", inputmode: "url", spellcheck: "false", autocomplete: "off", oninput: () => update() });
   models.value = saved.models;
-  const warning = h("div.notice", {}, h("p")), save = h("button.btn.primary", { type: "submit" }, "Save settings"), language = h("select", { id: "default-language", onchange: () => update() }, languageOptions(saved.language));
-  const changed = () => library.input.value !== saved.library || out.input.value !== saved.out || language.value !== saved.language || models.value !== saved.models;
+  const warning = h("div.notice", {}, h("p")), save = h("button.btn.primary", { type: "submit" }, "Save settings"), language = h("select", { id: "default-language", onchange: () => update() });
+  // every language there is: the supported ones first, then those that are not supported yet
+  const known = [...Object.entries(langs.languages).map(([code, l]) => [code, l.name, true]), ...Object.entries(langs.planned).map(([code, name]) => [code, name, false])];
+  const boxes = known.map(([code, name, works]) => {
+    const box = h("input", { type: "checkbox", id: `lang-${code}`, value: code, checked: saved.languages.includes(code), onchange: () => update() });
+    return { code, box, row: h("label.check", { for: box.id }, box, name, !works && h("span.pill.gray", {}, "Not supported yet")), works };
+  });
+  const checked = () => boxes.filter((b) => b.box.checked).map((b) => b.code);
+  const same = (a, b) => a.length === b.length && a.every((v) => b.includes(v));
+  const changed = () => library.input.value !== saved.library || out.input.value !== saved.out || language.value !== saved.language || models.value !== saved.models || !same(checked(), saved.languages);
   function update() {
+    const kept = language.value || saved.language, works = boxes.filter((b) => b.works && b.box.checked);
+    for (const b of works) b.box.disabled = works.length === 1; // at least one that is supported
+    language.replaceChildren(...languageOptions(works.some((b) => b.code === kept) ? kept : works[0].code, works.map((b) => b.code)));
     save.disabled = !changed();
     library.note.textContent = saved.library_missing && library.input.value === saved.library ? "This folder doesn't exist at the moment." : "";
     out.note.textContent = saved.out_missing && out.input.value === saved.out ? "This folder doesn't exist at the moment." : "";
@@ -728,20 +770,23 @@ async function settingsScreen() {
     warning.hidden = !saved.warning || changed();
     warning.firstChild.textContent = saved.warning ?? "";
   }
-  screen("Settings", [], h("form.narrow", { onsubmit: (event) => { event.preventDefault(); attempt(async () => {
-    saved = await api("/api/settings", "PUT", { library: library.input.value, out: out.input.value, language: language.value, models: models.value });
+  screen("Settings", [], settingsTabs(page), h("form.narrow", { onsubmit: (event) => { event.preventDefault(); attempt(async () => {
+    saved = await api("/api/settings", "PUT", { library: library.input.value, out: out.input.value, language: language.value, models: models.value, languages: checked() });
     langs = await api("/api/languages");
     library.input.value = saved.library; out.input.value = saved.out; models.value = saved.models;
     update(); toast("Settings saved");
   })(); } }, warning, h("section.card", {}, h("h2", {}, "Folders"), library.row, out.row,
     example,
     h("p.hint", {}, "If you change the translated folder, files already in the old one stay there: move them yourself if you want to keep them in the list.")),
-    h("section.card", {}, h("h2", {}, "Language"), h("div.setting", {}, h("label", { for: "default-language" }, "Translate into"), h("div.tools", {}, language),
-      h("p.hint", {}, `${supported()} A series can have its own language, chosen on its page.`))),
+    h("section.card", {}, h("h2", {}, "Languages"), h("div.setting", {}, h("p.label", {}, "Languages you want"),
+      h("div.checks", {}, boxes.map((b) => b.row)),
+      h("p.hint", {}, `${supported()} The others are kept for later: nothing is translated into them.`)),
+      h("div.setting", {}, h("label", { for: "default-language" }, "Translate into"), h("div.tools", {}, language),
+        h("p.hint", {}, "The language of every series, unless one has its own, chosen on its page."))),
     h("section.card", {}, h("h2", {}, "Models"), h("div.setting", {}, h("label", { for: "models" }, "Models address"), h("div.tools", {}, models),
       h("p.hint", {}, "The models that find, read and erase the text are downloaded from here the first time they are needed, about 320 MB in all. No account is needed. The app refuses any file that isn't the one it expects."))),
-    h("p.hint", {}, `These settings are also in ${saved.config}. After editing that file by hand, restart the app.`), save), automatic.card, database.card);
-  dirty = () => changed() || automatic.changed() || database.changed();
+    h("p.hint", {}, `These settings are also in ${saved.config}. After editing that file by hand, restart the app.`), save));
+  dirty = changed;
   update();
 }
 
@@ -783,7 +828,7 @@ async function route(again = false) {
     else link.removeAttribute("aria-current");
   const asked = current;
   try {
-    const stop = await (tab === "activity" ? activityScreen(rest[0]) : tab === "series" ? (rest[1] === "glossary" ? glossaryScreen(rest[0]) : seriesScreen(rest[0])) : tab === "check" ? checkScreen() : tab === "settings" ? settingsScreen() : tab === "review" ? reviewScreen(rest[0], Number(rest[1]) || 1, rest[2]) : libraryScreen());
+    const stop = await (tab === "activity" ? activityScreen(rest[0]) : tab === "series" ? (rest[1] === "glossary" ? glossaryScreen(rest[0]) : seriesScreen(rest[0])) : tab === "check" ? checkScreen() : tab === "settings" ? settingsScreen(rest[0] ?? "") : tab === "review" ? reviewScreen(rest[0], Number(rest[1]) || 1, rest[2]) : libraryScreen());
     if (asked === current) leave = stop; else stop?.();
     document.title = `${view.querySelector("h1").textContent || rest[0] || "Scantradarr"} - Scantradarr`;
   } catch (error) {
