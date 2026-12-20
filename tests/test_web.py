@@ -223,6 +223,20 @@ def test_other_sites_cannot_post(sso):
     assert sso.post("/api/queue/resume", headers={"Origin": "https://scantradarr.test"}).status_code == 200
 
 
+def test_unreachable_sign_on_is_explained(load):
+    web = load(OIDC_ISSUER=f"http://127.0.0.1:{free_port()}", OIDC_CLIENT_ID="manga", OIDC_CLIENT_SECRET="s3cret",
+               PUBLIC_URL="https://scantradarr.test")
+    with TestClient(web.app, base_url="https://scantradarr.test", follow_redirects=False) as c:
+        reply = c.get("/login")
+        assert reply.status_code == 503 and "sign-on service is not answering" in reply.text
+
+
+def test_sign_in_library_uses_no_deprecated_one():
+    check = ("import warnings; from authlib.deprecate import AuthlibDeprecationWarning as W; "
+             "warnings.simplefilter('error', W); import authlib.integrations.starlette_client")
+    subprocess.run([sys.executable, "-c", check], check=True)
+
+
 def test_refuses_to_start_without_settings(load):
     with pytest.raises(SystemExit, match="OIDC_ISSUER"):
         load()

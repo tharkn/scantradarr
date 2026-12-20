@@ -37,7 +37,7 @@ from authlib.integrations.starlette_client import OAuth
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from httpx import HTTPError
+from httpx2 import HTTPError
 from joserfc.errors import JoseError
 from PIL import Image
 from pydantic import BaseModel, Field
