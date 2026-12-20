@@ -444,6 +444,45 @@ def test_review_and_correct(client, done, tmp_path):
     assert client.get("/api/page", params={"path": done, "name": "001.jpg", "side": "translated"}).headers["content-type"] == "image/jpeg"
 
 
+def test_redraw_a_whole_file_from_the_queue(client, done, tmp_path):
+    assert client.post("/api/queue", json={"paths": ["Alpha/Alpha Ch. 2.cbz"], "redraw": True}).status_code == 404
+    queue = sys.modules["web"].queue
+    queue.pause("Claude plan limit")  # drawing doesn't need Claude
+    assert client.post("/api/queue", json={"paths": [done], "redraw": True}).status_code == 200
+    for _ in range(100):
+        item = client.get("/api/queue").json()["items"][-1]
+        if item["state"] == "done":
+            break
+        time.sleep(0.05)
+    assert item["state"] == "done" and item["redraw"] and not item["redo"]
+
+
+def test_redraw_starts_the_checks_over(load, tmp_path, monkeypatch):
+    T = load(SCANTRADARR_NO_LOGIN="1").T
+    source, output = tmp_path / "c" / "A Ch. 1.cbz", tmp_path / "A Ch. 1 [FR].cbz"
+    cbz(source)
+    shutil.copy(source, output)
+    chapter = T.Chapter(source)
+    blocks = {name: [{"id": f"{n}-1", "box": [1, 1, 9, 9], "bubble": None, "text": "Hi", "lines": []}]
+              for n, name in enumerate(chapter.names)}
+    chapter.save("fr", {b[0]["id"]: {"en": "Hi", "text": "Salut", "skip": False} for b in blocks.values()}, blocks)
+    with T.DB.writing() as run:
+        T.flag(run, "A Ch. 1", "fr", "glossary", {"0-1": "Hi = Yo"}, fine=1)
+        T.flag(run, "A Ch. 1", "fr", "fit", {"0-1": "Salut"})
+        T.flag(run, "A Ch. 1", "fr", "missing", {"1-1": ""}, fine=1)
+        T.flag(run, "other", "fr", "fit", {"0-1": "x"}, fine=1)
+    drawn = []
+    def letter(page, blocks, *_):
+        drawn.append(blocks[0]["id"])
+        return Image.new("RGB", (60, 90)), ["1-1"] if blocks[0]["id"] == "1-1" else []
+    monkeypatch.setattr(T, "letter", letter)
+    T.redraw(source, output, None, None, "fr")
+    with T.DB.reading() as run:
+        checks = sorted(tuple(r) for r in run("SELECT file, block, kind, fine FROM checks"))
+    assert drawn == ["0-1", "1-1"]
+    assert checks == [("A Ch. 1", "1-1", "fit", 0), ("A Ch. 1", "1-1", "missing", 0), ("other", "0-1", "fit", 1)]
+
+
 def test_failed_redraw_changes_nothing(client, done, tmp_path):
     chapter = client.web.T.Chapter(tmp_path / "lib" / done)
     before = chapter.translation("fr")
@@ -536,6 +575,23 @@ def test_smaller_lettering(load, monkeypatch):
     assert letter(True) == [(24, 8)], "a line that fits gets a fifth smaller"
     fits[0] = False
     assert letter(True) == [(13, 8)], "a line too long gets as small as it needs"
+
+
+def test_white_is_kept_around_text_unless_it_does_not_fit(load, monkeypatch):
+    import numpy as np
+    T, margins, fits = load(SCANTRADARR_NO_LOGIN="1").T, [], [True]
+    def free_space(page, block, colour, others, margin=11):
+        margins.append(margin)
+        return np.ones((500, 400), np.uint8)
+    monkeypatch.setattr(T, "free_space", free_space)
+    monkeypatch.setattr(T, "layout", lambda *_, **__: (20, ["x"], 200, 100, 22, fits[0]))
+    page = np.full((500, 400, 3), 255, np.uint8)
+    block = {"id": "1", "box": [120, 120, 280, 300], "bubble": [100, 100, 300, 400], "text": "Hi", "lines": [[120, 120, 280, 150]]}
+    letter = lambda: T.letter(page, [block], {"1": {"text": "Salut", "skip": False}}, None, "fr")[1]
+    assert letter() == [] and margins == [45], "11% of the 200 px of the bubble, on each side"
+    margins.clear()
+    fits[0] = False
+    assert letter() == ["1"] and margins == [45, 11], "as close to the outline as needed before it counts as too long"
 
 
 def test_a_line_can_be_turned(load):

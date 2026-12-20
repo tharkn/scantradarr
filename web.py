@@ -286,14 +286,14 @@ class Queue:
         with self.lock:
             return next((i for i in self.items if i["path"] == rel and i["state"] in ("waiting", "running")), None)
 
-    def add(self, rels, redo=False, automatic=False):
+    def add(self, rels, redo=False, automatic=False, redraw=False):
         with self.wake:
             for rel in rels:
                 if known := self.active(rel):
                     known["automatic"] = known.get("automatic", False) and automatic  # asked for by hand: it stays
                     continue
                 self.items = [i for i in self.items if i["path"] != rel]
-                self.items.append({"id": uuid.uuid4().hex, "path": rel, "state": "waiting", "redo": redo, "automatic": automatic,
+                self.items.append({"id": uuid.uuid4().hex, "path": rel, "state": "waiting", "redo": redo, "automatic": automatic, "redraw": redraw,
                                    "language": language_of(Path(rel).parent.name),
                                    "stage": None, "done": 0, "total": 0, "message": "", "log": [], "linked": False,
                                    "started": None, "finished": None})
@@ -352,7 +352,8 @@ class Queue:
                     else:
                         wait = min(left, wait or left)
                 self.drop_late()
-                waiting = [] if self.paused else [i for i in self.items if i["state"] == "waiting"]
+                waiting = [i for i in self.items if i["state"] == "waiting"  # drawing again doesn't need Claude
+                           and (not self.paused or i.get("redraw"))]
                 if waiting:
                     return min(waiting, key=lambda i: i.get("automatic", False))
                 if self.paused or not self.automatic_left() or time.time() < self.look_after:
@@ -414,8 +415,9 @@ class Queue:
             folder.mkdir(parents=True, exist_ok=True)
         except OSError as error:
             raise RuntimeError(f"The translated folder {folder} can't be created ({error.strerror}). Check it in Settings.")
+        redraw = item.get("redraw", False)
         command = COMMAND + [str(source), "-o", str(target), f"--series={source.parent.name}",
-                             "--lang", item["language"]] + (["--redo"] if item["redo"] else [])
+                             "--lang", item["language"]] + (["--redo"] if item["redo"] else []) + (["--redraw"] if redraw else [])
         with self.lock:
             if item not in self.items or self.closing:
                 return
@@ -451,10 +453,11 @@ class Queue:
                 last = item["log"][-1] if item["log"] else f"Stopped with code {code}."
                 if code == 0:
                     item.update(state="done", redo=False, finished=time.time())
-                    metrics.count("files_total", language=item["language"], result="linked" if item["linked"] else "translated")
-                    if not item["linked"]:  # a link costs nothing
+                    if not redraw:
+                        metrics.count("files_total", language=item["language"], result="linked" if item["linked"] else "translated")
+                    if not item["linked"] and not redraw:  # neither costs anything
                         self.count_automatic(item)
-                    if not item["linked"] and item["stage"] == "letter":  # the only stage that always counts all pages
+                    if not item["linked"] and not redraw and item["stage"] == "letter":  # the only stage that always counts all pages
                         metrics.count("pages_total", item["total"], language=item["language"])
                 elif code == T.PLAN_LIMIT:
                     item.update(state="waiting", redo=False)  # what is done is kept
@@ -1155,10 +1158,13 @@ def get_queue():
 
 
 @app.post("/api/queue")
-def add_to_queue(paths: list[str] = Body(embed=True), redo: bool = Body(False, embed=True)):
+def add_to_queue(paths: list[str] = Body(embed=True), redo: bool = Body(False, embed=True),
+                 redraw: bool = Body(False, embed=True)):
     for path in paths:
         original(path)
-    queue.add(paths, redo)
+        if redraw and not translated(path).is_file():
+            raise HTTPException(404, "This file has not been translated yet.")
+    queue.add(paths, redo and not redraw, redraw=redraw)
     return queue.view()
 
 

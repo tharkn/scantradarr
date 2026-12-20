@@ -226,13 +226,15 @@ async function seriesScreen(name) {
   const body = h("div"), bar = h("div.selection", { hidden: true }), top = banner(name, "files"), rest = h("button.btn", { onclick: () => { series.files.filter((f) => ["todo", "failed"].includes(state(f))).forEach((f) => picked.add(f.path)); draw(); } });
   const state = (file) => stateOf(file, queue);
 
-  const add = (files, redo = false) => attempt(async () => {
-    queue = await api("/api/queue", "POST", { paths: files.map((f) => f.path), redo });
+  const add = (files, redo = false, redraw = false) => attempt(async () => {
+    queue = await api("/api/queue", "POST", { paths: files.map((f) => f.path), redo, redraw });
     files.forEach((f) => picked.delete(f.path));
     showCount(queue); draw();
     toast(`${count(files.length, "file")} added to the queue`);
   });
   const again = (files) => (event) => confirm(`Translate ${count(files.length, "file")} from scratch, even if already in ${languageName(series.language)}? This replaces your corrections and uses your Claude plan.`) && add(files, true)(event);
+
+  const redrawn = (files) => (event) => confirm(`Draw the pages of ${count(files.length, "file")} again? The translation and your corrections are kept, Claude is not used, and their To check lines start over.`) && add(files, false, true)(event);
 
   function pick(files, index, shift) {
     const on = !picked.has(files[index].path), from = shift && last !== null && last.group === files[0].volume ? last.index : index;
@@ -274,10 +276,11 @@ async function seriesScreen(name) {
           await api(`/api/translated?path=${q(f.path)}`, "DELETE"); await load(); toast("Deleted");
         }) }, "Delete translated file"))))))))].filter(Boolean));
     if (focus) body.querySelector(`[data-key="${CSS.escape(focus)}"]`)?.focus();
-    const chosen = files.filter((f) => picked.has(f.path)), todo = chosen.filter((f) => ["todo", "failed"].includes(state(f))), redo = chosen.filter((f) => ["done", "linked"].includes(state(f)));
+    const chosen = files.filter((f) => picked.has(f.path)), todo = chosen.filter((f) => ["todo", "failed"].includes(state(f))), redo = chosen.filter((f) => ["done", "linked"].includes(state(f))), drawn = redo.filter((f) => !f.linked);
     bar.hidden = !chosen.length;
     bar.replaceChildren(...[h("p", {}, `${count(chosen.length, "file")} selected (${size(chosen.reduce((sum, f) => sum + f.size, 0))})`),
       h("button.btn", { onclick: () => { picked.clear(); draw(); } }, "Clear selection"),
+      drawn.length > 0 && h("button.btn", { onclick: redrawn(drawn) }, icon("edit"), `Redraw ${count(drawn.length, "file")}`),
       redo.length > 0 && h("button.btn", { onclick: again(redo) }, icon("redo"), redo.some((f) => f.linked) ? `Translate ${redo.length} anyway` : `Translate ${redo.length} again`),
       todo.length > 0 && h("button.btn.primary", { onclick: add(todo) }, icon("translate"), `Translate ${count(todo.length, "file")}`)].filter(Boolean));
   }
@@ -316,11 +319,11 @@ async function activityScreen(tab) {
     const label = `${i.series} ${i.label}`, shown = open.has(i.id);
     const row = h("tr", {},
       h("td", {}, i.state === "done" && !i.linked ? h("a", { href: reviewLink(i.path) }, label) : label, i.message && h("div.problem", {}, i.message)),
-      h("td.status", {}, pill(...pills[i.linked ? "linked" : i.state])),
+      h("td.status", {}, pill(...(i.redraw && i.state === "running" ? ["Redrawing", "blue"] : i.redraw && i.state === "done" ? ["Redrawn", "green"] : pills[i.linked ? "linked" : i.state]))),
       history ? h("td.when.dim", {}, i.finished ? new Date(i.finished * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "") : h("td.bar", {}, bar(i)),
       h("td.acts", {}, h("div", {},
         i.state === "done" && !i.linked && iconButton("edit", `Review ${label}`, { href: reviewLink(i.path) }),
-        i.state === "failed" && iconButton("redo", `Try ${label} again`, { onclick: attempt(async () => { draw(await api("/api/queue", "POST", { paths: [i.path] })); toast("Added to the queue"); }) }),
+        i.state === "failed" && iconButton("redo", `Try ${label} again`, { onclick: attempt(async () => { draw(await api("/api/queue", "POST", { paths: [i.path], redraw: !!i.redraw })); toast("Added to the queue"); }) }),
         i.log.length > 0 && iconButton("log", `Log of ${label}`, { "aria-expanded": String(shown), onclick: () => { shown ? open.delete(i.id) : open.add(i.id); snapshot = ""; load().catch(() => {}); } }),
         (i.state === "waiting" || i.state === "running") && iconButton("close", `${i.state === "running" ? "Stop" : "Remove"} ${label}`, { onclick: (e) => (i.state === "waiting" || confirm("Stop this translation? Finished parts are kept.")) && act(`/api/queue/${i.id}`, "DELETE", i.state === "running" ? "Stopped" : "Removed")(e) }))));
     return shown ? [row, h("tr.log", {}, h("td", { colSpan: 4 }, h("pre", {}, i.log.join("\n"))))] : [row];
@@ -379,7 +382,7 @@ async function checkScreen() {
       !kind.value && data.stopped && h("div.notice", {}, h("p", {}, h("strong", {}, "The queue is stopped. "), data.stopped), h("a.btn", { href: "#/activity" }, "Open the queue")),
       !kind.value && data.failed.length > 0 && h("section", {}, h("h2.group", {}, "Failed"), h("table.files", {}, h("tbody", {}, data.failed.map((i) => h("tr", {},
         h("td", {}, `${i.series} ${i.label}`, h("div.problem", {}, i.message)),
-        h("td.decide", {}, h("div", {}, h("button.btn.small", { onclick: attempt(async () => { showCount(await api("/api/queue", "POST", { paths: [i.path] })); await load(); toast("Added to the queue"); }) }, "Try again"),
+        h("td.decide", {}, h("div", {}, h("button.btn.small", { onclick: attempt(async () => { showCount(await api("/api/queue", "POST", { paths: [i.path], redraw: !!i.redraw })); await load(); toast("Added to the queue"); }) }, "Try again"),
           h("button.btn.small", { onclick: attempt(async () => { await api(`/api/queue/${i.id}/seen`, "POST"); await load(); }) }, "Dismiss")))))))),
       ...files.map((f) => h("section", {}, h("h2.group", {}, h("a", { href: seriesLink(f.series) }, f.series), ` ${f.label}`, h("span.dim", {}, count(f.lines.length, "line")),
         f.lines.length > 1 && h("button.btn.small", { onclick: (event) => confirm(`Accept ${count(f.lines.length, "line")} of ${f.series} ${f.label} as they are?`) && fine(f, f.lines)(event) }, "All fine")),

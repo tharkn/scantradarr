@@ -66,6 +66,9 @@ DB = db.Database(DATA, CONFIG)
 FONT = HERE / "fonts" / "ComicNeue-Bold.ttf"
 LOUD = HERE / "fonts" / "Bangers-Regular.ttf"  # shouts and skill names
 SMALLEST, ALLOWED_SMALLEST = 13, 8  # px; the second only for lines the user wants smaller
+LETTER_SIZE = 0.92  # largest lettering, as a multiple of the height of the original's lines
+AIR = 0.11          # white kept around the text, as a part of the bubble's shorter side
+THIN_MARGIN = 11    # px across; what a line too long for that gets instead
 IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".avif"}
 NBSP = "\u00a0"
 PLAN_LIMIT = 75  # exit code: the Claude plan is used up for now, run again later
@@ -744,7 +747,7 @@ def inpaint(net, page, mask):
 
 # ------------------------------------------------------------------- letter
 
-def free_space(page, block, colour, others):
+def free_space(page, block, colour, others, margin=THIN_MARGIN):
     """Where text may go: the bubble's own background, away from its outline."""
     h, w = page.shape[:2]
     x1, y1, x2, y2 = block["box"]
@@ -761,7 +764,7 @@ def free_space(page, block, colour, others):
         if inside.size:
             allowed[by1:by2, bx1:bx2] = labels == np.bincount(inside).argmax()
         allowed[:2], allowed[-2:], allowed[:, :2], allowed[:, -2:] = 0, 0, 0, 0
-        allowed = cv2.erode(allowed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+        allowed = cv2.erode(allowed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (margin, margin)))
     else:
         allowed[by1:by2, bx1:bx2] = 1
     for other in others:  # joined bubbles share one background
@@ -885,6 +888,29 @@ def typography(text, lang):
     return re.sub(r"(^|\n)… ", r"\1…", text)
 
 
+def lettering(block, allowed, turn, text, lang, usual, small):
+    """How to letter one line in the space it has: ({face, allowed}, layout)."""
+    if turn:  # lay the line out on a turned copy of the page, then turn the lettering back
+        height, width = allowed.shape
+        allowed = np.ascontiguousarray(np.rot90(allowed, -turn // 90))
+        block = {**block, "box": turned(block["box"], turn, width, height),
+                 "bubble": block["bubble"] and turned(block["bubble"], turn, width, height),
+                 # the short side of a line is the height of its letters, whichever way the original reads
+                 "lines": [[0, 0, 0, min(x2 - x1, y2 - y1)] for x1, y1, x2, y2 in block["lines"]]}
+    heights = [l[3] - l[1] for l in block["lines"]] or [24]
+    largest = int(np.clip(np.median(heights) * LETTER_SIZE, 16, 54))
+    face = LOUD if is_loud(block["text"], block["lines"], usual) else FONT
+    text = typography(text, lang)
+    fitted = layout(text, block, allowed, largest, lang, face=face)
+    if face == LOUD and fitted[0] < 24:  # too dense to read that small
+        face = FONT
+        fitted = layout(text, block, allowed, largest, lang)
+    if small:  # a fifth smaller than usual, or for a line too long, as small as it needs
+        largest = max(ALLOWED_SMALLEST, int(fitted[0] * 0.8)) if fitted[-1] else SMALLEST
+        fitted = layout(text, block, allowed, largest, lang, ALLOWED_SMALLEST, face)
+    return {"face": face, "allowed": allowed}, fitted
+
+
 def turned(box, turn, width, height):
     """Where a box of the page is once the page is turned the other way, so that text can be laid out flat."""
     x1, y1, x2, y2 = box
@@ -934,27 +960,17 @@ def letter(page, blocks, translation, model, lang, options={}):
     usual = np.median([l[3] - l[1] for b in todo for l in b["lines"]] or [24])
     for block in todo:
         others = [b["box"] for b in blocks if b is not block]
-        allowed = free_space(page, block, block["colour"], others)
+        bx1, by1, bx2, by2 = block["bubble"] or block["box"]
+        roomy = max(THIN_MARGIN, int(2 * AIR * min(bx2 - bx1, by2 - by1)) | 1)
         mine = options.get(block["id"], {})
         turn = mine.get("turn", 0)  # 90: reads from bottom to top, -90: from top to bottom
-        if turn:  # lay the line out on a turned copy of the page, then turn the lettering back
-            height, width = allowed.shape
-            allowed = np.ascontiguousarray(np.rot90(allowed, -turn // 90))
-            block = {**block, "box": turned(block["box"], turn, width, height),
-                     "bubble": block["bubble"] and turned(block["bubble"], turn, width, height),
-                     # the short side of a line is the height of its letters, whichever way the original reads
-                     "lines": [[0, 0, 0, min(x2 - x1, y2 - y1)] for x1, y1, x2, y2 in block["lines"]]}
-        heights = [l[3] - l[1] for l in block["lines"]] or [24]
-        largest = int(np.clip(np.median(heights) * 1.15, 18, 60))
-        face = LOUD if is_loud(block["text"], block["lines"], usual) else FONT
-        text = typography(translation[block["id"]]["text"], lang)
-        size, lines, cx, top, step, ok = layout(text, block, allowed, largest, lang, face=face)
-        if face == LOUD and size < 24:  # too dense to read that small
-            face = FONT
-            size, lines, cx, top, step, ok = layout(text, block, allowed, largest, lang)
-        if mine.get("small"):  # a fifth smaller than usual, or for a line too long, as small as it needs
-            largest = max(ALLOWED_SMALLEST, int(size * 0.8)) if ok else SMALLEST
-            size, lines, cx, top, step, ok = layout(text, block, allowed, largest, lang, ALLOWED_SMALLEST, face)
+        # white around the text first; if the line does not fit like that, as close to the outline as before
+        for margin in (roomy, THIN_MARGIN):
+            how, fitted = lettering(block, free_space(page, block, block["colour"], others, margin), turn,
+                                     translation[block["id"]]["text"], lang, usual, mine.get("small"))
+            if fitted[-1] or margin == THIN_MARGIN:
+                break
+        (size, lines, cx, top, step, ok), face, allowed = fitted, how["face"], how["allowed"]
         if not ok:
             tight.append(block["id"])
         font = ImageFont.truetype(str(face), size)
@@ -1217,16 +1233,25 @@ def translate_chapter(path, output, model, net, lang, redo=False, series=None):
 
 
 def redraw(path, output, names, net, lang):
-    """Letter some pages of a finished file again, after a correction."""
-    chapter = Chapter(path)
+    """Letter pages of a finished file again: some after a correction, or all of them (names=None) with what
+    is saved. Claude is not asked. A whole file starts its checks over: what was marked as fine comes back."""
+    chapter, everything = Chapter(path), names is None
+    names, total = chapter.names if everything else names, len(chapter.names)
     unknown = [n for n in names if n not in chapter.names]
     if unknown or not output.is_file():
         raise Stop(f"Unknown page: {', '.join(unknown)}" if unknown else "This file has not been translated yet.")
     with zipfile.ZipFile(output) as finished:
-        write(chapter, output, finished, names, net, lang, lambda i: None)
+        if everything:
+            print("Lettering", flush=True)
+        tick = (lambda i: progress("letter", i, total)) if everything else (lambda i: None)
+        _, tight = write(chapter, output, finished, names, net, lang, tick, reset=everything)
+    if everything:
+        print(f"Done: {total} pages drawn again -> {output}", flush=True)
+        if tight:
+            print(f"Did not fit, check by eye: {', '.join(tight)}")
 
 
-def write(chapter, output, source, names, net, lang, tick):
+def write(chapter, output, source, names, net, lang, tick, reset=False):
     """Write the output: `names` lettered from the original, everything else copied from source."""
     analysis, translation = chapter.analysis, chapter.translation(lang)
     changed, tight, done = 0, [], 0
@@ -1257,6 +1282,9 @@ def write(chapter, output, source, names, net, lang, tick):
     finally:
         partial.unlink(missing_ok=True)
     with DB.writing() as run:
+        if reset:  # "missing" is only recorded when translating, and such a line is still in English: keep it, not as fine
+            run("DELETE FROM checks WHERE file = ? AND language = ? AND kind <> 'missing'", (chapter.path.stem, lang))
+            run("UPDATE checks SET fine = 0 WHERE file = ? AND language = ?", (chapter.path.stem, lang))
         drawn = {b["id"] for name in names for b in analysis.get(name, [])} - set(tight)
         run.many("DELETE FROM checks WHERE file = ? AND language = ? AND kind = 'fit' AND block = ?",
                  [(chapter.path.stem, lang, key) for key in sorted(drawn)])
@@ -1280,6 +1308,8 @@ def main():
     parser.add_argument("--model", default=os.environ.get("CLAUDE_MODEL", "sonnet"), help="Claude model (default: sonnet)")
     parser.add_argument("--redo", action="store_true",
                         help="ignore the saved reading and translation, and the check for files already in that language")
+    parser.add_argument("--redraw", action="store_true",
+                        help="only letter a finished file again, with the saved translation, and start its checks over")
     parser.add_argument("--series", help="whose glossary to use (default: the series named in the file)")
     parser.add_argument("--pages", nargs="+", metavar="PAGE", help="only letter these pages again (one chapter)")
     args = parser.parse_args()
@@ -1298,7 +1328,7 @@ def main():
     for cbz in chapters:
         print(f"== {cbz.name}", flush=True)
         output = args.output if single else (args.output or cbz.parent) / f"{cbz.stem} [{args.lang.upper()}].cbz"
-        if args.pages:
+        if args.pages or args.redraw:
             redraw(cbz, output, args.pages, net, args.lang)
         else:
             translate_chapter(cbz, output, args.model, net, args.lang, args.redo, args.series)
