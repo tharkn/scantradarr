@@ -53,7 +53,8 @@ Needs Python 3.13 and [Claude Code](https://claude.com/claude-code), signed in.
 ## Image
 
 On every push to `main`, GitHub Actions runs the tests, then builds `ghcr.io/tharkn/scantradarr` (amd64) with
-two tags: `latest`, and `sha-<commit>` to go back to a given version. It uses an NVIDIA card through the `nvidia`
+two tags: `latest`, and `sha-<commit>`. Publishing a GitHub release, named like `v1.2.3`, gives the image of its commit
+that version as a third tag. Run a version, not `latest`: it never changes, and going back is choosing the one before. It uses an NVIDIA card through the `nvidia`
 container runtime (driver 525 or newer), and the processor when there is none.
 
 ## Automatic translation

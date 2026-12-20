@@ -61,3 +61,5 @@ width (390 px), with no error in the console.
 - Never commit models, manga pages or text, glossaries, or secrets (`.gitignore` covers the usual places).
 - No `Co-Authored-By` or other attribution lines in commits.
 - Commit or push only when the owner asks. A push to `main` publishes a new `latest` image.
+- A release is `vX.Y.Z` on a commit of `main`; `release.yml` tags its image with the same name. Its notes give that tag,
+  never `latest`.

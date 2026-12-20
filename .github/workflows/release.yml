@@ -1,0 +1,46 @@
+# Gives the image of a release its version as a tag, so that it can be pinned: ghcr.io/…:v1.2.3.
+# Nothing is rebuilt: it is the image that CI tested and built for the release's commit.
+name: Release image
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing release, such as v1.2.3
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag the image of this commit with the version
+        env:
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Name releases like v1.2.3, not '$TAG'."; exit 1; }
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          if docker buildx imagetools inspect "$image:$TAG" >/dev/null 2>&1; then
+            echo "$image:$TAG already exists: a version never changes."; exit 0
+          fi
+          # CI may still be building: wait for it, up to 40 minutes.
+          for _ in $(seq 80); do
+            docker buildx imagetools inspect "$image:sha-${commit:0:7}" >/dev/null 2>&1 && break
+            sleep 30
+          done
+          docker buildx imagetools create --tag "$image:$TAG" "$image:sha-${commit:0:7}"
