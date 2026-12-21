@@ -38,6 +38,8 @@ jobs:
           if docker buildx imagetools inspect "$image:$TAG" >/dev/null 2>&1; then
             echo "$image:$TAG already exists: a version never changes."; exit 0
           fi
+          gh api "repos/$GITHUB_REPOSITORY/contents/web.py?ref=$commit" -H "Accept: application/vnd.github.raw" \
+            | grep -q "^RELEASE = \"${TAG#v}\"" || { echo "RELEASE in web.py is not ${TAG#v}."; exit 1; }
           # CI may still be building: wait for it, up to 40 minutes.
           for _ in $(seq 80); do
             docker buildx imagetools inspect "$image:sha-${commit:0:7}" >/dev/null 2>&1 && break

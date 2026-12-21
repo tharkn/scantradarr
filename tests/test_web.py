@@ -7,6 +7,7 @@ import importlib
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -199,7 +200,7 @@ def test_sign_in_and_out(sso):
     assert reply.headers["location"] == "/"
     cookie = reply.headers["set-cookie"].lower()
     assert "httponly" in cookie and "secure" in cookie and "samesite=lax" in cookie
-    assert sso.get("/api/me").json() == {"name": "Test Person", "login": True}
+    assert sso.get("/api/me").json() == {"name": "Test Person", "login": True, "version": web_release()}
     sso.post("/logout")
     assert sso.get("/api/me").status_code == 401
 
@@ -1447,3 +1448,12 @@ def test_text_reader_takes_only_the_graphics_memory_it_needs(monkeypatch):
         T.rapid.cache_clear()
     assert given["EngineConfig.onnxruntime.cuda_ep_cfg.arena_extend_strategy"] == "kSameAsRequested"
 
+
+
+def web_release():
+    return sys.modules["web"].RELEASE
+
+
+def test_version_of_the_app(client):
+    assert client.get("/api/me").json()["version"] == client.web.RELEASE
+    assert re.fullmatch(r"\d+\.\d+\.\d+", client.web.RELEASE)

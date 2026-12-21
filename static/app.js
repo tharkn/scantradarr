@@ -855,6 +855,7 @@ addEventListener("beforeunload", (event) => { if (dirty()) event.preventDefault(
 const me = await api("/api/me");
 langs = await api("/api/languages");
 if (me.login) document.getElementById("me").append(me.name, h("button.btn", { onclick: attempt(async () => { await api("/logout", "POST"); location.href = "/signed-out"; }) }, "Sign out"));
+document.getElementById("version").textContent = `Version ${me.version}`;
 for (const name of ["library", "check", "settings"]) document.querySelector(`nav [data-tab=${name}]`).prepend(icon(name));
 menu.prepend(icon("activity"));
 menu.append(icon("next"));

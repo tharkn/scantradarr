@@ -49,6 +49,7 @@ import metrics
 import translate as T
 
 HERE = Path(__file__).resolve().parent
+RELEASE = "0.7.2"  # shown in the sidebar; release.yml refuses a tag that says something else
 CONFIG = T.CONFIG
 try:
     saved, own = config.load(CONFIG)
@@ -940,7 +941,8 @@ async def lifespan(_):
 
 
 # Tells an open page that its script is out of date.
-VERSION = hashlib.sha256(b"".join((HERE / "static" / name).read_bytes() for name in ("index.html", "app.js", "app.css"))).hexdigest()[:12]
+VERSION = hashlib.sha256(RELEASE.encode() + b"".join((HERE / "static" / name).read_bytes()
+                                                     for name in ("index.html", "app.js", "app.css"))).hexdigest()[:12]
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
@@ -1038,7 +1040,7 @@ def signed_out():
 
 @app.get("/api/me")
 def me(request: Request):
-    return {"name": request.state.user["name"], "login": not NO_LOGIN}
+    return {"name": request.state.user["name"], "login": not NO_LOGIN, "version": RELEASE}
 
 
 @app.get("/api/settings")

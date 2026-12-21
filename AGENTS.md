@@ -67,5 +67,5 @@ screens you did not change must be identical. No error in the console, no sidewa
 - No `Co-Authored-By` or other attribution lines in commits.
 - A change in what the user sees, a setting or a variable updates its wiki page. `README.md` stays a short overview.
 - Commit or push only when the owner asks. A push to `main` publishes a new `latest` image.
-- A release is `vX.Y.Z` on a commit of `main`; `release.yml` tags its image with the same name. Its notes give that tag,
+- A release is `vX.Y.Z` on a commit of `main` that has `RELEASE = "X.Y.Z"` in `web.py`; `release.yml` tags its image with the same name. Its notes give that tag,
   never `latest`.
