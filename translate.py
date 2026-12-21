@@ -428,6 +428,13 @@ def claude_problem(message):
     return Stop(f"Claude Code: {message}")
 
 
+def why(reply, code):
+    """For a failure that comes without a message: what else Claude Code says about it, on one line."""
+    found = [f"{key} {reply[key]}" for key in ("subtype", "terminal_reason", "api_error_status", "stop_reason", "errors")
+             if reply.get(key) and reply[key] != "success"]
+    return " ".join(", ".join(found or [f"exit code {code}"]).split())
+
+
 def claude(*request, **options):
     """Ask Claude, and count it."""
     result = "error"
@@ -459,7 +466,7 @@ def ask_claude(system, prompt, schema, model, folder, tools="", timeout=900):
                         ("cache_write", "cache_creation_input_tokens")):
         metrics.report("claude_tokens_total", usage.get(field) or 0, kind=kind)
     if run.returncode or reply.get("is_error"):
-        raise claude_problem(str(reply.get("result") or run.stderr[-800:]).strip())
+        raise claude_problem(str(reply.get("result") or run.stderr[-800:]).strip() or why(reply, run.returncode))
     return reply.get("structured_output") or json.loads(reply["result"])
 
 

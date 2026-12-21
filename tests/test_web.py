@@ -1457,3 +1457,20 @@ def web_release():
 def test_version_of_the_app(client):
     assert client.get("/api/me").json()["version"] == client.web.RELEASE
     assert re.fullmatch(r"\d+\.\d+\.\d+", client.web.RELEASE)
+
+
+@pytest.mark.parametrize("reply, said", [
+    ({"subtype": "success", "terminal_reason": "api_error", "api_error_status": 529, "result": ""},
+     "Claude Code: terminal_reason api_error, api_error_status 529"),
+    ({"subtype": "error_max_structured_output_retries", "errors": ["no valid\noutput"]},
+     "Claude Code: subtype error_max_structured_output_retries, errors ['no valid\\noutput']"),
+    ({}, "Claude Code: exit code 1"),
+    ({"result": "Invalid API key", "terminal_reason": "api_error"}, "Claude Code: Invalid API key"),
+])
+def test_a_claude_failure_without_a_message_still_says_why(monkeypatch, reply, said):
+    import translate as T
+    answer = subprocess.CompletedProcess([], 1, json.dumps({"is_error": True, **reply}), "")
+    monkeypatch.setattr(T.subprocess, "run", lambda *_, **__: answer)
+    with pytest.raises(T.Stop) as problem:
+        T.ask_claude("system", "prompt", {}, "sonnet", ".")
+    assert str(problem.value) == said
