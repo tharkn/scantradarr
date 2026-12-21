@@ -1429,3 +1429,21 @@ def test_database_stays_while_the_queue_works(client, tmp_path):
 
 def test_database_needs_a_session(sso):
     assert sso.put("/api/database", json={"postgres": None}).status_code in (401, 403)
+
+
+def test_text_reader_takes_only_the_graphics_memory_it_needs(monkeypatch):
+    import translate as T
+    given = {}
+    library = type(sys)("rapidocr")
+    library.LangRec = library.ModelType = library.OCRVersion = type("Any", (), {"EN": 1, "MOBILE": 1, "PPOCRV5": 1})
+    library.RapidOCR = lambda params: given.update(params)
+    monkeypatch.setitem(sys.modules, "rapidocr", library)
+    monkeypatch.setattr(T, "model_path", lambda name: name)
+    monkeypatch.setattr(T, "has_cuda", lambda: True)
+    T.rapid.cache_clear()
+    try:
+        T.rapid()
+    finally:
+        T.rapid.cache_clear()
+    assert given["EngineConfig.onnxruntime.cuda_ep_cfg.arena_extend_strategy"] == "kSameAsRequested"
+

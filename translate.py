@@ -240,7 +240,9 @@ def rapid():
     return RapidOCR(params={
         "Rec.lang_type": LangRec.EN, "Rec.model_type": ModelType.MOBILE, "Rec.ocr_version": OCRVersion.PPOCRV5,
         "Rec.model_path": model_path(model_files.READER),
-        "EngineConfig.onnxruntime.use_cuda": has_cuda(), "Global.log_level": "error"})
+        "EngineConfig.onnxruntime.use_cuda": has_cuda(), "Global.log_level": "error",
+        # crops come in many sizes: the default reserves ever larger blocks, until the card is full
+        "EngineConfig.onnxruntime.cuda_ep_cfg.arena_extend_strategy": "kSameAsRequested"})
 
 
 def read_rapid(crop):
