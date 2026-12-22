@@ -687,9 +687,9 @@ def test_lettering_sizes_grow_with_the_scan(load, monkeypatch):
     monkeypatch.setattr(T, "layout", layout)
     margins = []
     monkeypatch.setattr(T, "free_space", lambda page, block, colour, others, margin: margins.append(margin) or np.ones((9, 9), np.uint8))
-    def letter(side, height):
+    def letter(width, height, tall=None):
         asked.clear(), margins.clear()
-        page = np.full((side, side, 3), 255, np.uint8)
+        page = np.full((tall or round(width * 1.42), width, 3), 255, np.uint8)
         block = {"id": "1", "box": [100, 100, 700, 400], "bubble": [90, 90, 710, 410], "text": "Hi",
                  "lines": [[100, 100, 700, 100 + height]]}
         T.letter(page, [block], {"1": {"text": "Salut", "skip": False}}, None, "fr")
@@ -698,6 +698,8 @@ def test_lettering_sizes_grow_with_the_scan(load, monkeypatch):
     assert letter(800, 10) == (16, 13), "nor does a smaller one get smaller limits"
     assert letter(3450, 90) == (82, 39), "a scan three times larger: as large as the original's lines, and a smallest size in proportion"
     assert letter(3450, 300) == (162, 39), "with a limit in proportion too"
+    assert letter(2300, 90, tall=1634) == (54, 13), "a spread of two usual pages is one usual page tall"
+    assert letter(800, 90, tall=12000) == (54, 13), "and a long strip is as wide as one"
     fits[0] = False
     letter(1150, 90)
     assert margins == [71, 11]
@@ -1501,6 +1503,19 @@ def test_reading_models_are_freed_before_lettering(monkeypatch):
     monkeypatch.setattr(T, "model_path", lambda name: name)
     T.release(net)
     assert net("detector.onnx") is not detector and T.rapid.cache_info().currsize == 0
+
+
+def test_models_are_freed_between_files(monkeypatch, tmp_path):
+    import translate as T
+    files = [tmp_path / f"A - Ch. 000{i}.cbz" for i in (1, 2)]
+    for file in files:
+        file.touch()
+    done = []
+    monkeypatch.setattr(T, "translate_chapter", lambda cbz, *_: done.append(cbz.name))
+    monkeypatch.setattr(T, "release", lambda net: done.append("freed"))
+    monkeypatch.setattr(sys, "argv", ["translate.py", *map(str, files)])
+    T.main()
+    assert done == ["A - Ch. 0001.cbz", "freed", "A - Ch. 0002.cbz", "freed"], "the next file reads with all the memory"
 
 
 def test_lama_gets_a_large_window_shrunk(monkeypatch):

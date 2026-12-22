@@ -70,7 +70,8 @@ SMALLEST, ALLOWED_SMALLEST = 13, 8  # px; the second only for lines the user wan
 LETTER_SIZE = 0.92  # largest lettering, as a multiple of the height of the original's lines
 AIR = 0.11          # white kept around the text, as a part of the bubble's shorter side
 THIN_MARGIN = 11    # px across; what a line too long for that gets instead
-BASE_SIDE = 1150    # px: the shorter side of the pages the sizes in px are for; larger scans get them in proportion
+BASE_SIDE = 1150    # px: the width of the pages the sizes in px are for; larger scans get them in proportion
+PAGE_RATIO = 1.42   # a page is about this many times as tall as it is wide; a spread is measured as one page
 LAMA_PIXELS = 1_000_000  # largest window LaMa erases at once: about 1 GB of memory
 IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".avif"}
 NBSP = "\u00a0"
@@ -1077,7 +1078,8 @@ def letter(page, blocks, translation, model, lang, options={}):
     image = Image.fromarray(page)
     draw, tight = ImageDraw.Draw(image), []
     usual = np.median([l[3] - l[1] for b in todo for l in b["lines"]] or [24])
-    scale = max(1, min(page.shape[:2]) / BASE_SIDE)
+    height, width = page.shape[:2]
+    scale = max(1, min(width, height / PAGE_RATIO) / BASE_SIDE)
     thin = int(THIN_MARGIN * scale) | 1
     for block in todo:
         others = [b["box"] for b in blocks if b is not block]
@@ -1287,7 +1289,7 @@ def link(source, output):
 
 
 def release(net):
-    """Free the models loaded so far, and the graphics memory they keep: lettering needs it. They load again if asked."""
+    """Free the models loaded so far, and the graphics memory they keep, for the next step. They load again if asked."""
     rapid.cache_clear()
     getattr(net, "cache_clear", lambda: None)()
     gc.collect()
@@ -1462,6 +1464,7 @@ def main():
             redraw(cbz, output, args.pages, net, args.lang)
         else:
             translate_chapter(cbz, output, args.model, net, args.lang, args.redo, args.series)
+        release(net)  # the next file reads first: it needs the memory the lettering took
 
 
 if __name__ == "__main__":
