@@ -26,6 +26,7 @@ import argparse
 import contextlib
 import copy
 import functools
+import gc
 import glob
 import hashlib
 import html
@@ -70,6 +71,7 @@ LETTER_SIZE = 0.92  # largest lettering, as a multiple of the height of the orig
 AIR = 0.11          # white kept around the text, as a part of the bubble's shorter side
 THIN_MARGIN = 11    # px across; what a line too long for that gets instead
 BASE_SIDE = 1150    # px: the shorter side of the pages the sizes in px are for; larger scans get them in proportion
+LAMA_PIXELS = 1_000_000  # largest window LaMa erases at once: about 1 GB of memory
 IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".avif"}
 NBSP = "\u00a0"
 PLAN_LIMIT = 75  # exit code: the Claude plan is used up for now, run again later
@@ -92,18 +94,45 @@ def model_path(name):
         raise Stop(str(error)) from error
 
 
-def session(name):
+def session(name, card=None):
+    """A model on the graphics card if there is one with room for it, else on the CPU."""
     options = ort.SessionOptions()
     options.log_severity_level = 3
     options.intra_op_num_threads = 4
     providers = ["CPUExecutionProvider"]
-    if has_cuda():
+    if has_cuda() if card is None else card:
         providers.insert(0, ("CUDAExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"}))
-    net = ort.InferenceSession(model_path(name), options, providers=providers)
+    try:
+        net = ort.InferenceSession(model_path(name), options, providers=providers)
+    except Exception as error:
+        if len(providers) == 1 or not out_of_memory(error):
+            raise
+        print(f"  {name}: no room left on the graphics card", flush=True)
+        return session(name, card=False)
     card = net.get_providers()[0].startswith("CUDA")
     print(f"  {name}: {'graphics card' if card else 'CPU'}", flush=True)
     metrics.report("model_loads_total", device="graphics_card" if card else "cpu")
     return net
+
+
+def out_of_memory(error):
+    return any(sign in str(error) for sign in ("Failed to allocate memory", "out of memory", "ALLOC_FAILED"))
+
+
+def infer(model, name, feed, outputs=None):
+    """Run a model; if the graphics card has no memory left for this input, run it on the CPU instead."""
+    try:
+        return model(name).run(outputs, feed)
+    except Exception as error:
+        if not out_of_memory(error):
+            raise
+        print(f"  {name}: not enough graphics memory for this page, on the CPU instead", flush=True)
+        return on_cpu(name).run(outputs, feed)
+
+
+@functools.cache
+def on_cpu(name):
+    return session(name, card=False)
 
 
 @functools.cache
@@ -700,14 +729,14 @@ def text_mask_near(page, block, colour):
     return cv2.dilate(cv2.bitwise_and(differs, zone), np.ones((5, 5), np.uint8)) & zone
 
 
-def text_probability(net, page):
+def text_probability(model, page):
     """Per-pixel chance of being lettering (comic-text-detector, 1024 px)."""
     h, w = page.shape[:2]
     ratio = 1024 / max(h, w)
     nh, nw = round(h * ratio), round(w * ratio)
     small = np.zeros((1024, 1024, 3), np.float32)
     small[:nh, :nw] = cv2.resize(page, (nw, nh), interpolation=cv2.INTER_AREA) / 255
-    seg = net.run(["seg"], {"images": small.transpose(2, 0, 1)[None]})[0][0, 0]
+    seg = infer(model, "textmask.onnx", {"images": small.transpose(2, 0, 1)[None]}, ["seg"])[0][0, 0]
     return cv2.resize(seg[:nh, :nw], (w, h))
 
 
@@ -806,20 +835,30 @@ def letters_on_art(page, block, probability, colour, flat):
     return mask, light, box
 
 
-def inpaint(net, page, mask):
-    """LaMa on a window around the mask."""
+def inpaint(model, page, mask):
+    """LaMa on a window around the mask. Its memory grows with the window: a larger one than LAMA_PIXELS is shrunk
+    for LaMa, and only what fills the hole is enlarged back."""
     ys, xs = np.where(mask)
     h, w = page.shape[:2]
     x1, x2 = max(0, xs.min() - 96), min(w, xs.max() + 96)
     y1, y2 = max(0, ys.min() - 96), min(h, ys.max() + 96)
     crop, hole = page[y1:y2, x1:x2], mask[y1:y2, x1:x2]
     ch, cw = hole.shape
-    pad = ((0, -ch % 8), (0, -cw % 8))
-    image = np.pad(crop, (*pad, (0, 0)), mode="symmetric").astype(np.float32) / 255
-    holes = (np.pad(hole, pad, mode="symmetric") > 0).astype(np.float32)
-    names = [i.name for i in net.get_inputs()]
-    result = net.run(None, {names[0]: image.transpose(2, 0, 1)[None], names[1]: holes[None, None]})[0][0]
-    result = np.clip(result.transpose(1, 2, 0)[:ch, :cw] * 255, 0, 255).astype(np.uint8)
+    shrink = min(1.0, (LAMA_PIXELS / (ch * cw)) ** 0.5)
+    image, holes = crop, hole
+    if shrink < 1:
+        size = (max(8, round(cw * shrink)), max(8, round(ch * shrink)))
+        image = cv2.resize(crop, size, interpolation=cv2.INTER_AREA)
+        holes = cv2.resize(hole, size, interpolation=cv2.INTER_AREA)  # any part of a hole stays one
+    sh, sw = holes.shape
+    pad = ((0, -sh % 8), (0, -sw % 8))
+    image = np.pad(image, (*pad, (0, 0)), mode="symmetric").astype(np.float32) / 255
+    holes = (np.pad(holes, pad, mode="symmetric") > 0).astype(np.float32)
+    names = [i.name for i in model("lama.onnx").get_inputs()]
+    result = infer(model, "lama.onnx", {names[0]: image.transpose(2, 0, 1)[None], names[1]: holes[None, None]})[0][0]
+    result = np.clip(result.transpose(1, 2, 0)[:sh, :sw] * 255, 0, 255).astype(np.uint8)
+    if shrink < 1:
+        result = cv2.resize(result, (cw, ch), interpolation=cv2.INTER_CUBIC)
     page[y1:y2, x1:x2] = np.where(hole[..., None] > 0, result, crop)
 
 
@@ -1012,7 +1051,7 @@ def letter(page, blocks, translation, model, lang, options={}):
         mask = None
         if not (block["bubble"] and flat):
             if probability is None:
-                probability = text_probability(model("textmask.onnx"), original)
+                probability = text_probability(model, original)
             found = flat and letters_on_art(original, block, probability, colour, True)
             found = found or letters_on_art(original, block, probability, colour, False)
             if found:
@@ -1034,7 +1073,7 @@ def letter(page, blocks, translation, model, lang, options={}):
             part = np.zeros_like(art)
             part[y:y + h, x:x + w] = art[y:y + h, x:x + w]
             if part.any():
-                inpaint(model("lama.onnx"), page, part)
+                inpaint(model, page, part)
     image = Image.fromarray(page)
     draw, tight = ImageDraw.Draw(image), []
     usual = np.median([l[3] - l[1] for b in todo for l in b["lines"]] or [24])
@@ -1247,6 +1286,13 @@ def link(source, output):
         partial.unlink(missing_ok=True)  # still there if output was this link already
 
 
+def release(net):
+    """Free the models loaded so far, and the graphics memory they keep: lettering needs it. They load again if asked."""
+    rapid.cache_clear()
+    getattr(net, "cache_clear", lambda: None)()
+    gc.collect()
+
+
 def translate_chapter(path, output, model, net, lang, redo=False, series=None):
     """Read, translate and letter one file. Every step is saved, so it can stop and go on later."""
     started = time.monotonic()
@@ -1288,6 +1334,7 @@ def translate_chapter(path, output, model, net, lang, redo=False, series=None):
         analysis |= analyse({n: chapter.page(n) for n in names}, chapter.keys, net("detector.onnx"), model,
                             lambda: progress("read", next(done), total))
         save()
+    release(net)
 
     waiting = [(n, analysis[n]) for n in chapter.names if any(b["id"] not in translation for b in analysis[n])]
     runs = parts(waiting)

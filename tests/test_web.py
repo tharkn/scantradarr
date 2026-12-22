@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+import numpy as np
 import pytest
 from authlib.jose import JsonWebKey, jwt
 from fastapi.testclient import TestClient
@@ -1474,6 +1475,75 @@ def test_text_reader_takes_only_the_graphics_memory_it_needs(monkeypatch):
     finally:
         T.rapid.cache_clear()
     assert given["EngineConfig.onnxruntime.cuda_ep_cfg.arena_extend_strategy"] == "kSameAsRequested"
+
+
+class FakeNet:
+    """A model that answers with zeros the size of its first input, or fails like a full graphics card."""
+    def __init__(self, error=None):
+        self.error, self.given = error, []
+
+    def get_inputs(self):
+        return [type("Input", (), {"name": n}) for n in ("image", "mask")]
+
+    def run(self, outputs, feed):
+        self.given.append(next(iter(feed.values())).shape)
+        if self.error:
+            raise Exception(self.error)
+        return [np.zeros(next(iter(feed.values())).shape, np.float32)]
+
+
+def test_reading_models_are_freed_before_lettering(monkeypatch):
+    import functools
+    import translate as T
+    net = functools.cache(lambda name: object())
+    detector = net("detector.onnx")
+    T.rapid.cache_clear()
+    monkeypatch.setattr(T, "model_path", lambda name: name)
+    T.release(net)
+    assert net("detector.onnx") is not detector and T.rapid.cache_info().currsize == 0
+
+
+def test_lama_gets_a_large_window_shrunk(monkeypatch):
+    import translate as T
+    net = FakeNet()
+    page = np.full((3000, 3000, 3), 200, np.uint8)
+    mask = np.zeros((3000, 3000), np.uint8)
+    mask[200:2600, 300:2800] = 255
+    T.inpaint(lambda name: net, page, mask)
+    _, _, h, w = net.given[0]
+    assert h * w <= T.LAMA_PIXELS * 1.02, "about a million pixels, not the 6.6 million of the window"
+    assert (page[200:2600, 300:2800] == 0).all() and (page[:100] == 200).all(), "the hole filled at full size, nothing else"
+    page = np.full((600, 600, 3), 200, np.uint8)
+    mask = np.zeros((600, 600), np.uint8)
+    mask[200:300, 200:300] = 255
+    T.inpaint(lambda name: net, page, mask)
+    assert net.given[1] == (1, 3, 296, 296), "a usual window as it is, padded to a multiple of 8"
+
+
+def test_full_graphics_memory_means_the_cpu(monkeypatch):
+    import translate as T
+    cpu = FakeNet()
+    monkeypatch.setattr(T, "on_cpu", lambda name: cpu)
+    full = FakeNet("Failed to allocate memory for requested buffer of size 1073741824")
+    T.infer(lambda name: full, "lama.onnx", {"image": np.zeros((1, 3, 8, 8), np.float32)})
+    assert full.given and cpu.given, "the page is done on the CPU instead"
+    with pytest.raises(Exception, match="bad input"):
+        T.infer(lambda name: FakeNet("bad input"), "lama.onnx", {"image": np.zeros((1, 3, 8, 8), np.float32)})
+
+
+def test_a_model_without_room_on_the_graphics_card_loads_on_the_cpu(monkeypatch):
+    import translate as T
+    loaded = []
+    def session(path, options, providers):
+        loaded.append(providers)
+        if len(providers) > 1:
+            raise Exception("Exception during initialization: bfc_arena.cc:358 Failed to allocate memory for requested buffer")
+        return type("Net", (), {"get_providers": lambda self: ["CPUExecutionProvider"]})()
+    monkeypatch.setattr(T.ort, "InferenceSession", session)
+    monkeypatch.setattr(T, "model_path", lambda name: name)
+    monkeypatch.setattr(T, "has_cuda", lambda: True)
+    T.session("textmask.onnx")
+    assert loaded[-1] == ["CPUExecutionProvider"] and len(loaded) == 2
 
 
 
