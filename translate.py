@@ -160,21 +160,44 @@ def detect(net, page, threshold=0.35):
         "images": small.transpose(2, 0, 1)[None],
         "orig_target_sizes": np.array([[w, h]], dtype=np.int64),
     })[:3]
-    bubbles, texts = [], []
+    found = []  # (is a bubble, box), most certain first
     for label, box, score in sorted(zip(labels[0], boxes[0], scores[0]), key=lambda r: -r[2]):
         if score < threshold:
             continue
         x1, y1, x2, y2 = (int(v) for v in box)
         box = [max(0, x1), max(0, y1), min(w, x2), min(h, y2)]
-        if box[2] - box[0] < 8 or box[3] - box[1] < 8:
-            continue
-        group, limit = (bubbles, 0.7) if int(label) == 0 else (texts, 0.45)
-        twin = next((other for other in group if iou_min(box, other) >= limit), None)
-        if twin is None:
-            group.append(box)
-        elif group is texts:  # two boxes over the same lines: keep one covering both
-            twin[:] = [min(twin[0], box[0]), min(twin[1], box[1]), max(twin[2], box[2]), max(twin[3], box[3])]
+        if box[2] - box[0] >= 8 and box[3] - box[1] >= 8:
+            found.append((int(label) == 0, box))
+    bubbles = []
+    for box in (box for is_bubble, box in found if is_bubble):
+        if not any(iou_min(box, other) >= 0.7 for other in bubbles):
+            bubbles.append(box)
+    texts = []
+    for box in (box for is_bubble, box in found if not is_bubble):
+        twin = next((other for other in texts if iou_min(box, other) >= 0.45), None)
+        both = twin and [min(twin[0], box[0]), min(twin[1], box[1]), max(twin[2], box[2]), max(twin[3], box[3])]
+        if twin is None or not stays_in_bubbles(both, (twin, box), bubbles):
+            texts.append(box)  # a text of its own, such as a sound effect drawn across a bubble's text
+        else:  # two boxes over the same lines: keep one covering both
+            twin[:] = both
     return bubbles, texts
+
+
+def share_in(a, b):
+    """How much of box a is inside box b."""
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    return max(0, w) * max(0, h) / ((a[2] - a[0]) * (a[3] - a[1]))
+
+
+def bubble_of(box, bubbles):
+    """The smallest bubble that holds most of a text box, or None."""
+    return min((b for b in bubbles if share_in(box, b) >= 0.6), key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), default=None)
+
+
+def stays_in_bubbles(union, parts, bubbles):
+    """Whether a box covering parts stays, for the most part, in the bubble of each part that has one."""
+    return all(share_in(union, bubble) >= 0.6 for bubble in (bubble_of(part, bubbles) for part in parts) if bubble)
 
 
 # --------------------------------------------------------------------- read
@@ -185,7 +208,7 @@ SLACK = 12  # px around a text box that are still read
 def own_crop(page, box, bubble, others, pad):
     """(crop, x, y): the page around a text box, with the other text boxes, and whatever is outside the box's own bubble,
     painted over in the background colour, so that a neighbour's letters, or a sound effect across the outline, are not
-    read as its own. Nothing inside the box itself is touched. The bubble is left alone when it has no flat background,
+    read as its own. Inside the box, only another text of its own is painted over. The bubble is left alone when it has no flat background,
     or when painting it would take away some of the box's own letters."""
     h, w = page.shape[:2]
     x1, y1 = max(0, box[0] - pad), max(0, box[1] - pad)
@@ -204,6 +227,8 @@ def own_crop(page, box, bubble, others, pad):
     near[max(0, box[1] - SLACK - y1):box[3] + SLACK - y1, max(0, box[0] - SLACK - x1):box[2] + SLACK - x1] = True
     crop[~near] = paint
     crop[box[1] - y1:box[3] - y1, box[0] - x1:box[2] - x1] = page[box[1]:box[3], box[0]:box[2]]
+    for ox1, oy1, ox2, oy2 in (o for o in others if share_in(o, box) >= 0.6):  # a text of its own inside this box
+        crop[max(0, oy1 - y1):max(0, oy2 - y1), max(0, ox1 - x1):max(0, ox2 - x1)] = paint
     if bubble is None or not flat:
         return crop, x1, y1
     rx1, ry1, rx2, ry2 = min(x1, bubble[0]), min(y1, bubble[1]), max(x2, bubble[2]), max(y2, bubble[3])
@@ -336,9 +361,7 @@ def analyse(pages, keys, net, model, tick=lambda: None):
         bubbles, texts = detect(net, page)
         blocks = []
         for box in texts:
-            owner = max(bubbles, key=lambda b: iou_min(box, b), default=None)
-            if owner is not None and iou_min(box, owner) < 0.6:
-                owner = None
+            owner = bubble_of(box, bubbles)
             text, confidence, lines = ocr(page, box, owner, [t for t in texts if t is not box])
             blocks.append({"box": box, "bubble": owner, "text": text,
                            "confidence": round(confidence, 2), "lines": lines})
@@ -398,7 +421,7 @@ READ_SCHEMA = {
 }
 
 SYSTEM = """You are a professional manga translator working from English into {prompt}.
-You receive the text blocks of one chapter in reading order, as read by OCR.
+You receive the text blocks of one chapter in reading order, as read by OCR; bubble says whether a block is inside a speech bubble.
 - Fix obvious OCR mistakes from context before translating.
 - Write natural, spoken {name} that fits each character. Choose {informal}/{formal} from the relationships and stay consistent.
 - A sentence can run over several blocks: translate it so it still flows across the same blocks.
@@ -406,8 +429,8 @@ You receive the text blocks of one chapter in reading order, as read by OCR.
 - Keep character names. Translate skill, item and rank names consistently.
 - Keep the punctuation's tone. Use normal sentence case; the lettering adds capitals.
 - In status windows and stat lists, put each [entry] on its own line with \\n. Use no line breaks anywhere else.
-- Translate chapter titles, shouts and English sound effects too (a short {name} equivalent).
-- Set skip to true, with an empty text, for unreadable text, scanlation credits, translator notes, URLs, watermarks, the series title or logo, and anything that is not story text.
+- Translate chapter titles and what characters shout or exclaim, in a bubble or not.
+- Set skip to true, with an empty text, for sound effects (onomatopoeia drawn as part of the art, such as RUSTLE, CLICK, VRRR, THUD or a long AAARGH outside any bubble: they stay as drawn), unreadable text, scanlation credits, translator notes, URLs, watermarks, the series title or logo, and anything that is not story text.
 - The glossary is binding: use its {name} for every term it lists (adapting only plural, gender and articles), its {informal}/{formal}, and its notes.
 Return every id exactly once.
 
@@ -503,7 +526,7 @@ def ask_claude(system, prompt, schema, model, folder, tools="", timeout=900):
 
 def translate(blocks, before, glossary, chapter, model):
     """{id: {en, text, skip}} for some consecutive blocks; before is the lines just above them."""
-    todo = [{"id": b["id"], "en": b["text"]} for b in blocks]
+    todo = [{"id": b["id"], "en": b["text"], "bubble": bool(b.get("bubble"))} for b in blocks]
     context = ""
     if before:
         context = ("\n\nAlready translated, just before these blocks (context only, don't return them):\n"

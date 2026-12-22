@@ -833,6 +833,51 @@ def test_a_line_is_read_without_its_neighbours_letters(load):
     assert (kept[40 - y:60 - y, 104 - x:110 - x] == 0).all()
 
 
+def detector(found, page=(1000, 1000)):
+    """A detector that finds these (is a bubble, box, score)."""
+    return type("Net", (), {"run": lambda self, outputs, feed: [
+        np.array([[0 if bubble else 1 for bubble, _, _ in found]]), np.array([[box for _, box, _ in found]], np.float32),
+        np.array([[score for _, _, score in found]], np.float32)]})()
+
+
+def test_a_sound_effect_across_a_bubble_stays_apart_from_its_text():
+    import translate as T
+    page = np.full((1000, 1000, 3), 255, np.uint8)
+    bubble, text, sound = [200, 100, 400, 300], [240, 150, 360, 250], [100, 50, 600, 900]
+    _, texts = T.detect(detector([(True, bubble, 0.97), (False, text, 0.92), (False, sound, 0.58)]), page)
+    assert texts == [text, sound], "not one box over the bubble's text, the sound effect and the art between"
+    twice = [235, 160, 370, 245]  # the same lines found again
+    _, texts = T.detect(detector([(True, bubble, 0.97), (False, text, 0.92), (False, twice, 0.6)]), page)
+    assert texts == [[235, 150, 370, 250]], "two boxes over the same lines are still one"
+    _, texts = T.detect(detector([(False, text, 0.92), (False, sound, 0.58)]), page)
+    assert texts == [sound], "outside any bubble, as before"
+
+
+def test_a_text_inside_another_is_not_read_twice():
+    import translate as T
+    page = np.full((200, 300, 3), 250, np.uint8)
+    page[20:40, 20:200] = 0    # a sound effect
+    page[100:120, 100:160] = 0  # a bubble's text across it
+    sound, text = [10, 10, 290, 190], [95, 95, 165, 125]
+    crop, x, y = T.own_crop(page, sound, None, [text], 5)
+    assert (crop[100 - y:120 - y, 100 - x:160 - x] == 250).all() and (crop[20 - y:40 - y, 20 - x:200 - x] == 0).all()
+
+
+def test_the_translator_knows_which_texts_are_in_a_bubble(load, monkeypatch):
+    T, sent = load(SCANTRADARR_NO_LOGIN="1").T, []
+    def claude(system, prompt, *_, **__):
+        sent.append((system, json.loads(prompt.split("Blocks:\n")[1])))
+        return {"blocks": [{"id": "p-1", "text": "Salut", "skip": False}, {"id": "p-2", "text": "", "skip": True}],
+                "terms": [], "address": []}
+    monkeypatch.setattr(T, "claude", claude)
+    glossary = type("G", (), {"lang": "fr", "prompt": lambda self: "", "add": lambda self, *_: None})()
+    blocks = [{"id": "p-1", "text": "HI", "bubble": [1, 1, 9, 9]}, {"id": "p-2", "text": "RUSTLE", "bubble": None}]
+    lines = T.translate(blocks, [], glossary, "A - Ch. 0001", "m")
+    assert [b["bubble"] for b in sent[0][1]] == [True, False]
+    assert "sound effects" in sent[0][0].split("Set skip to true")[1].split("\n")[0], "they stay as drawn"
+    assert lines["p-2"] == {"en": "RUSTLE", "text": "", "skip": True}
+
+
 def test_parts_never_split_a_page(load):
     T = load(SCANTRADARR_NO_LOGIN="1").T
     pages = [(f"p{i}", [0] * 9) for i in range(100)]
