@@ -69,6 +69,7 @@ SMALLEST, ALLOWED_SMALLEST = 13, 8  # px; the second only for lines the user wan
 LETTER_SIZE = 0.92  # largest lettering, as a multiple of the height of the original's lines
 AIR = 0.11          # white kept around the text, as a part of the bubble's shorter side
 THIN_MARGIN = 11    # px across; what a line too long for that gets instead
+BASE_SIDE = 1150    # px: the shorter side of the pages the sizes in px are for; larger scans get them in proportion
 IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".avif"}
 NBSP = "\u00a0"
 PLAN_LIMIT = 75  # exit code: the Claude plan is used up for now, run again later
@@ -887,14 +888,14 @@ def hyphenated(text, lang):
                 yield text[:cut] + "\x01" + text[cut:]
 
 
-def layout(text, block, allowed, largest, lang, smallest=SMALLEST, face=FONT):
+def layout(text, block, allowed, largest, lang, smallest=SMALLEST, face=FONT, scale=1):
     """Biggest lettering that fits; splits words only when that clearly helps."""
-    best = place(text, block, allowed, largest, smallest, face)
+    best = place(text, block, allowed, largest, smallest, face, scale)
     hyphens = re.sub(r"(?<=\w{3})-(?=\w)", "-\x00", text)
     for options in ([hyphens] if hyphens != text else [], hyphenated(hyphens, lang)):
-        if best[-1] and best[0] >= (0.75 * largest if face == LOUD else min(30, 0.75 * largest)):
+        if best[-1] and best[0] >= (0.75 * largest if face == LOUD else min(30 * scale, 0.75 * largest)):
             break
-        split = max((place(o, block, allowed, largest, smallest, face) for o in options),
+        split = max((place(o, block, allowed, largest, smallest, face, scale) for o in options),
                     key=lambda r: (r[-1], r[0]), default=None)
         if split and split[-1] and (not best[-1] or split[0] >= best[0] * 1.25):
             best = split
@@ -910,7 +911,7 @@ def is_loud(text, lines, usual):
             or ("!" in text and height > 1.35 * usual))
 
 
-def place(text, block, allowed, largest, smallest, face):
+def place(text, block, allowed, largest, smallest, face, scale=1):
     words = [shown(word) for word in re.split(r"[ \n]|(?<=[\x00\x01])", text)]
     x1, y1, x2, y2 = block["box"]
     total = cv2.integral(allowed)
@@ -924,12 +925,13 @@ def place(text, block, allowed, largest, smallest, face):
         return inside >= 0.995 * (c - a) * (d - b)
 
     # Try the original spot first, then nudge towards wherever there is room.
-    reach_x, reach_y = max(12, (x2 - x1) * 0.25), max(12, (y2 - y1) * 0.25)
+    reach_x, reach_y = max(12 * scale, (x2 - x1) * 0.25), max(12 * scale, (y2 - y1) * 0.25)
     centres = sorted(((x1 + x2) / 2 + i * reach_x / 3, (y1 + y2) / 2 + j * reach_y / 3)
                      for i in range(-3, 4) for j in range(-3, 4))
     centres.sort(key=lambda c: abs(c[0] - (x1 + x2) / 2) + abs(c[1] - (y1 + y2) / 2))
     span = max(x2 - x1, (block["bubble"] or block["box"])[2] - (block["bubble"] or block["box"])[0])
-    for size in range(largest, smallest - 1, -1):
+    # as many tries on a large scan as on a small one, the smallest size always among them
+    for size in [*range(largest, smallest, -max(1, round(scale))), smallest]:
         font = ImageFont.truetype(str(face), size)
         step = size * 1.08
         longest = max(font.getlength(word) for word in words)
@@ -965,8 +967,8 @@ def typography(text, lang):
     return re.sub(r"(^|\n)… ", r"\1…", text)
 
 
-def lettering(block, allowed, turn, text, lang, usual, small):
-    """How to letter one line in the space it has: ({face, allowed}, layout)."""
+def lettering(block, allowed, turn, text, lang, usual, small, scale=1):
+    """How to letter one line in the space it has: ({face, allowed}, layout). Sizes in px are multiplied by scale."""
     if turn:  # lay the line out on a turned copy of the page, then turn the lettering back
         height, width = allowed.shape
         allowed = np.ascontiguousarray(np.rot90(allowed, -turn // 90))
@@ -975,16 +977,17 @@ def lettering(block, allowed, turn, text, lang, usual, small):
                  # the short side of a line is the height of its letters, whichever way the original reads
                  "lines": [[0, 0, 0, min(x2 - x1, y2 - y1)] for x1, y1, x2, y2 in block["lines"]]}
     heights = [l[3] - l[1] for l in block["lines"]] or [24]
-    largest = int(np.clip(np.median(heights) * LETTER_SIZE, 16, 54))
+    largest = int(np.clip(np.median(heights) * LETTER_SIZE, 16 * scale, 54 * scale))
+    smallest, allowed_smallest = round(SMALLEST * scale), round(ALLOWED_SMALLEST * scale)
     face = LOUD if is_loud(block["text"], block["lines"], usual) else FONT
     text = typography(text, lang)
-    fitted = layout(text, block, allowed, largest, lang, face=face)
-    if face == LOUD and fitted[0] < 24:  # too dense to read that small
+    fitted = layout(text, block, allowed, largest, lang, smallest, face, scale)
+    if face == LOUD and fitted[0] < 24 * scale:  # too dense to read that small
         face = FONT
-        fitted = layout(text, block, allowed, largest, lang)
+        fitted = layout(text, block, allowed, largest, lang, smallest, FONT, scale)
     if small:  # a fifth smaller than usual, or for a line too long, as small as it needs
-        largest = max(ALLOWED_SMALLEST, int(fitted[0] * 0.8)) if fitted[-1] else SMALLEST
-        fitted = layout(text, block, allowed, largest, lang, ALLOWED_SMALLEST, face)
+        largest = max(allowed_smallest, int(fitted[0] * 0.8)) if fitted[-1] else smallest
+        fitted = layout(text, block, allowed, largest, lang, allowed_smallest, face, scale)
     return {"face": face, "allowed": allowed}, fitted
 
 
@@ -1035,17 +1038,19 @@ def letter(page, blocks, translation, model, lang, options={}):
     image = Image.fromarray(page)
     draw, tight = ImageDraw.Draw(image), []
     usual = np.median([l[3] - l[1] for b in todo for l in b["lines"]] or [24])
+    scale = max(1, min(page.shape[:2]) / BASE_SIDE)
+    thin = int(THIN_MARGIN * scale) | 1
     for block in todo:
         others = [b["box"] for b in blocks if b is not block]
         bx1, by1, bx2, by2 = block["bubble"] or block["box"]
-        roomy = max(THIN_MARGIN, int(2 * AIR * min(bx2 - bx1, by2 - by1)) | 1)
+        roomy = max(thin, int(2 * AIR * min(bx2 - bx1, by2 - by1)) | 1)
         mine = options.get(block["id"], {})
         turn = mine.get("turn", 0)  # 90: reads from bottom to top, -90: from top to bottom
         # white around the text first; if the line does not fit like that, as close to the outline as before
-        for margin in (roomy, THIN_MARGIN):
+        for margin in (roomy, thin):
             how, fitted = lettering(block, free_space(page, block, block["colour"], others, margin), turn,
-                                     translation[block["id"]]["text"], lang, usual, mine.get("small"))
-            if fitted[-1] or margin == THIN_MARGIN:
+                                     translation[block["id"]]["text"], lang, usual, mine.get("small"), scale)
+            if fitted[-1] or margin == thin:
                 break
         (size, lines, cx, top, step, ok), face, allowed = fitted, how["face"], how["allowed"]
         if not ok:

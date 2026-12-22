@@ -660,7 +660,7 @@ def test_smaller_lettering_is_a_choice_per_line(client, done):
 def test_smaller_lettering(load, monkeypatch):
     import numpy as np
     T, asked, fits = load(SCANTRADARR_NO_LOGIN="1").T, [], [True]
-    def layout(text, block, allowed, largest, lang, smallest=13, face=None):
+    def layout(text, block, allowed, largest, lang, smallest=13, face=None, scale=1):
         asked.append((largest, smallest))
         return (30 if len(asked) % 2 else largest), ["x"], 20, 10, 9, fits[0]
     monkeypatch.setattr(T, "layout", layout)
@@ -675,6 +675,33 @@ def test_smaller_lettering(load, monkeypatch):
     assert letter(True) == [(24, 8)], "a line that fits gets a fifth smaller"
     fits[0] = False
     assert letter(True) == [(13, 8)], "a line too long gets as small as it needs"
+
+
+def test_lettering_sizes_grow_with_the_scan(load, monkeypatch):
+    import numpy as np
+    T, asked, fits = load(SCANTRADARR_NO_LOGIN="1").T, [], [True]
+    def layout(text, block, allowed, largest, lang, smallest=13, face=None, scale=1):
+        asked.append((largest, smallest))
+        return largest, ["x"], 20, 10, 9, fits[0]
+    monkeypatch.setattr(T, "layout", layout)
+    margins = []
+    monkeypatch.setattr(T, "free_space", lambda page, block, colour, others, margin: margins.append(margin) or np.ones((9, 9), np.uint8))
+    def letter(side, height):
+        asked.clear(), margins.clear()
+        page = np.full((side, side, 3), 255, np.uint8)
+        block = {"id": "1", "box": [100, 100, 700, 400], "bubble": [90, 90, 710, 410], "text": "Hi",
+                 "lines": [[100, 100, 700, 100 + height]]}
+        T.letter(page, [block], {"1": {"text": "Salut", "skip": False}}, None, "fr")
+        return asked[0]
+    assert letter(1150, 90) == (54, 13), "a page of the usual size keeps the usual limit"
+    assert letter(800, 10) == (16, 13), "nor does a smaller one get smaller limits"
+    assert letter(3450, 90) == (82, 39), "a scan three times larger: as large as the original's lines, and a smallest size in proportion"
+    assert letter(3450, 300) == (162, 39), "with a limit in proportion too"
+    fits[0] = False
+    letter(1150, 90)
+    assert margins == [71, 11]
+    letter(3450, 90)
+    assert margins == [71, 33], "the white around the text is already a part of the bubble; the thin margin grows"
 
 
 def test_white_is_kept_around_text_unless_it_does_not_fit(load, monkeypatch):
