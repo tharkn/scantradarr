@@ -150,6 +150,15 @@ def client(load):
         yield c
 
 
+def blocks_of(prompt):
+    """The lines of the blocks a translation prompt asks for."""
+    return prompt.split("Blocks:\n")[1].splitlines()
+
+
+def numbers(prompt):
+    return [int(line.split("\t")[0]) for line in blocks_of(prompt)]
+
+
 def until(check, seconds=10):
     end = time.time() + seconds
     while time.time() < end:
@@ -751,7 +760,7 @@ def test_a_line_can_be_asked_again(client, done, monkeypatch):
     ask = lambda **more: client.post("/api/review/retranslate", json={"path": done, "line": "001-1", "note": "say héros", **more})
     assert ask().json() == {"text": "Salut, héros", "warning": None}
     system, prompt = asked[0]
-    assert "French" in system and "say héros" in prompt and '"Hero": "Héros"' in prompt and '"present": "Salut"' in prompt
+    assert "French" in system and "say héros" in prompt and "Hero\tHéros" in prompt and '"present": "Salut"' in prompt
     assert T.load_lines("A - Ch. 0001", "fr")["001-1"]["text"] == "Salut", "nothing is saved"
     assert ask(line="nope").status_code == 404 and ask(note="x" * 501).status_code == 422
     assert ask(path="../x.cbz").status_code == 404
@@ -804,10 +813,46 @@ def test_translation_records_what_to_check(client, done, tmp_path, monkeypatch):
     tight = []
     T.write(chapter, tmp_path / "out_fr" / done, chapter.zip, ["001.jpg"], None, "fr", lambda i: None)
     assert rows() == []
-    monkeypatch.setattr(T, "claude", lambda *_, **__: {"blocks": [], "terms": [], "address": []})
+    monkeypatch.setattr(T, "claude", lambda *_, **__: {"blocks": [], "skip": [], "terms": [], "address": []})
     lines = T.translate([{"id": "001-1", "text": "Hello Hero"}], [], T.Glossary("A", "fr"), chapter.path.stem, "m")
     chapter.save("fr", lines)
     assert flagged(client) == {"001-1": ["missing"]}
+
+
+def test_claude_gets_only_the_terms_the_text_mentions(load):
+    T = load(SCANTRADARR_NO_LOGIN="1").T
+    terms = {"Goblin": "Gobelin", "King of Heroes": "Roi des héros", "Mana Stone": "Pierre de mana", "Élan": "Élan",
+             "The One": "L'Unique", "Ki": "Ki", "Hero": "Héros"}
+    texts = ["The goblins RAN!", "The king of HER0ES", "élan\nvital", "This one?"]
+    assert list(T.mentioned(terms, texts)) == ["Goblin", "King of Heroes", "Élan", "The One"], \
+        "plurals, case and accents; one uncommon word is enough; common words count when there is nothing else"
+    assert list(T.mentioned(terms, ["Two heroes", "ki"])) == ["King of Heroes", "Ki", "Hero"]
+    assert T.mentioned(terms, []) == {}
+
+
+def test_translation_prompt_is_compact(client, done, monkeypatch):
+    T, asked = client.web.T, []
+    with T.Glossary("A", "fr").editing() as data:
+        data["terms"] |= {"Dungeon": "Donjon", "Sword": "Épée"}
+        data["address"]["A -> B"] = "tu"
+        data["notes"].append("Keep it short.")
+
+    def claude(system, prompt, schema, *_, **__):
+        asked.append((system, prompt, schema))
+        return {"blocks": [{"id": 1, "text": " Le donjon "}, {"id": 3, "text": "Ignoré"}, {"id": 9, "text": "?"}],
+                "skip": [3], "terms": [], "address": []}
+    monkeypatch.setattr(T, "claude", claude)
+    blocks = [{"id": "p/001-1", "text": "The DUNGEON\tgate"}, {"id": "p/001-2", "text": "Run!"}, {"id": "p/001-3", "text": "scans.example"}]
+    lines = T.translate(blocks, [{"en": "Hello\nHero", "text": "Salut\nhéros"}], T.Glossary("A", "fr"), "A - Ch. 0001", "m")
+    assert lines == {"p/001-1": {"en": "The DUNGEON\tgate", "text": "Le donjon", "skip": False},
+                     "p/001-2": {"en": "Run!", "text": "", "skip": True},
+                     "p/001-3": {"en": "scans.example", "text": "", "skip": True}}, "numbers map back to ids; skip wins; a block not returned is left out"
+    system, prompt, schema = asked[0]
+    assert prompt.endswith("Blocks:\n1\t-\tThe DUNGEON gate\n2\t-\tRun!\n3\t-\tscans.example")
+    assert "Hello\\nHero\tSalut\\nhéros" in prompt, "line breaks stay visible, one line per block"
+    assert "Dungeon\tDonjon" in prompt and "Hero\tHéros" in prompt and "Sword" not in prompt, "the terms of these lines only"
+    assert "A -> B: tu" in prompt and "- Keep it short." in prompt and "Glossary of the series A:" in prompt
+    assert schema["properties"]["skip"]["items"] == {"type": "integer"} and "number" in system
 
 
 # ---------------------------------------------------------------- pipeline
@@ -866,15 +911,14 @@ def test_a_text_inside_another_is_not_read_twice():
 def test_the_translator_knows_which_texts_are_in_a_bubble(load, monkeypatch):
     T, sent = load(SCANTRADARR_NO_LOGIN="1").T, []
     def claude(system, prompt, *_, **__):
-        sent.append((system, json.loads(prompt.split("Blocks:\n")[1])))
-        return {"blocks": [{"id": "p-1", "text": "Salut", "skip": False}, {"id": "p-2", "text": "", "skip": True}],
-                "terms": [], "address": []}
+        sent.append((system, blocks_of(prompt)))
+        return {"blocks": [{"id": 1, "text": "Salut"}], "skip": [2], "terms": [], "address": []}
     monkeypatch.setattr(T, "claude", claude)
-    glossary = type("G", (), {"lang": "fr", "prompt": lambda self: "", "add": lambda self, *_: None})()
+    glossary = type("G", (), {"lang": "fr", "prompt": lambda self, texts: "", "add": lambda self, *_: None})()
     blocks = [{"id": "p-1", "text": "HI", "bubble": [1, 1, 9, 9]}, {"id": "p-2", "text": "RUSTLE", "bubble": None}]
     lines = T.translate(blocks, [], glossary, "A - Ch. 0001", "m")
-    assert [b["bubble"] for b in sent[0][1]] == [True, False]
-    assert "sound effects" in sent[0][0].split("Set skip to true")[1].split("\n")[0], "they stay as drawn"
+    assert sent[0][1] == ["1\tb\tHI", "2\t-\tRUSTLE"]
+    assert "sound effects" in sent[0][0].split("Put in skip")[1].split("\n")[0], "they stay as drawn"
     assert lines["p-2"] == {"en": "RUSTLE", "text": "", "skip": True}
 
 
@@ -898,8 +942,8 @@ def test_volume_reuses_chapter_pages_and_resumes(load, tmp_path, monkeypatch):
         calls.append(prompt)
         if len(calls) == 2:
             raise T.PlanLimit("limit")
-        blocks = json.loads(prompt.split("Blocks:\n")[1])
-        return {"blocks": [{"id": b["id"], "text": "fr " + b["id"], "skip": False} for b in blocks], "terms": [{"en": "x", "text": "y"}], "address": []}
+        blocks = [line.split("\t") for line in blocks_of(prompt)]
+        return {"blocks": [{"id": int(n), "text": "fr " + en} for n, _, en in blocks], "skip": [], "terms": [{"en": "x", "text": "y"}], "address": []}
 
     monkeypatch.setattr(T, "analyse", fake_read)
     monkeypatch.setattr(T, "already_in", lambda *_: False)
@@ -920,8 +964,8 @@ def test_volume_reuses_chapter_pages_and_resumes(load, tmp_path, monkeypatch):
     assert read == ["0002-0001.jpg"] and not (tmp_path / "out/v.cbz").exists()
     T.translate_chapter(lib / "A - Vol. 01.cbz", tmp_path / "out/v.cbz", "m", net, "fr")
     assert read == ["0002-0001.jpg"], "pages are read once"
-    assert T.Chapter(lib / "A - Vol. 01.cbz").translation("fr")["0001-0002-1"]["text"] == "fr 002-1"
-    assert "fr 002-1" in calls[-1], "the lines just before are given as context"
+    assert T.Chapter(lib / "A - Vol. 01.cbz").translation("fr")["0001-0002-1"]["text"] == "fr 002.jpg"
+    assert "002.jpg\tfr 002.jpg" in calls[-1], "the lines just before are given as context"
 
 
 @pytest.mark.parametrize("text,limit", [("You've hit your session limit · resets 3pm", True), ("Claude usage limit reached", True),
@@ -1056,7 +1100,7 @@ def test_glossary_belongs_to_the_series_folder(client, load, tmp_path, monkeypat
 
     def fake_claude(system, prompt, *_, **__):
         asked.append(prompt)
-        return {"blocks": [{"id": b["id"], "text": "Salut", "skip": False} for b in json.loads(prompt.split("Blocks:\n")[1])], "terms": [{"en": "Sword", "text": "Épée"}], "address": []}
+        return {"blocks": [{"id": n, "text": "Salut"} for n in numbers(prompt)], "skip": [], "terms": [{"en": "Sword", "text": "Épée"}], "address": []}
 
     monkeypatch.setattr(T, "claude", fake_claude)
     T.translate_chapter(tmp_path / "lib/A/A - Vol. 03.cbz", tmp_path / "out/x.cbz", "m", lambda n: None, "fr", series="A")
@@ -1107,7 +1151,7 @@ def test_second_language_shares_the_reading(load, tmp_path, monkeypatch):
     monkeypatch.setattr(T, "already_in", lambda *_: False)
     monkeypatch.setattr(T, "analyse", lambda pages, keys, *_: reads.append(1) or {n: [{"id": f"{keys[n]}-1", "text": "Hi", "box": [1, 1, 9, 9], "bubble": None, "lines": []}] for n in pages})
     monkeypatch.setattr(T, "letter", lambda page, *_: (None, []))
-    monkeypatch.setattr(T, "claude", lambda system, prompt, *_, **__: {"blocks": [{"id": b["id"], "text": system.split("into ")[1][:6], "skip": False} for b in json.loads(prompt.split("Blocks:\n")[1])], "terms": [{"en": "Hi", "text": "Hi"}], "address": []})
+    monkeypatch.setattr(T, "claude", lambda system, prompt, *_, **__: {"blocks": [{"id": n, "text": system.split("into ")[1][:6]} for n in numbers(prompt)], "skip": [], "terms": [{"en": "Hi", "text": "Hi"}], "address": []})
     path, run = tmp_path / "lib/A/A - Vol. 03.cbz", lambda lang, **k: T.translate_chapter(tmp_path / "lib/A/A - Vol. 03.cbz", tmp_path / f"{lang}.cbz", "m", lambda n: None, lang, series="A", **k)
     run("fr"), run("xx"), run("xx", redo=True)
     assert len(reads) == 1, "the pages are read once for all languages"

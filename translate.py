@@ -421,7 +421,8 @@ READ_SCHEMA = {
 }
 
 SYSTEM = """You are a professional manga translator working from English into {prompt}.
-You receive the text blocks of one chapter in reading order, as read by OCR; bubble says whether a block is inside a speech bubble.
+You receive the text blocks of one chapter in reading order, as read by OCR: one per line, its number, a tab, b if it is
+inside a speech bubble or - if not, a tab, then the English. \\n in a block is a line break.
 - Fix obvious OCR mistakes from context before translating.
 - Write natural, spoken {name} that fits each character. Choose {informal}/{formal} from the relationships and stay consistent.
 - A sentence can run over several blocks: translate it so it still flows across the same blocks.
@@ -430,9 +431,9 @@ You receive the text blocks of one chapter in reading order, as read by OCR; bub
 - Keep the punctuation's tone. Use normal sentence case; the lettering adds capitals.
 - In status windows and stat lists, put each [entry] on its own line with \\n. Use no line breaks anywhere else.
 - Translate chapter titles and what characters shout or exclaim, in a bubble or not.
-- Set skip to true, with an empty text, for sound effects (onomatopoeia drawn as part of the art, such as RUSTLE, CLICK, VRRR, THUD or a long AAARGH outside any bubble: they stay as drawn), unreadable text, scanlation credits, translator notes, URLs, watermarks, the series title or logo, and anything that is not story text.
+- Put in skip, not in blocks, the number of sound effects (onomatopoeia drawn as part of the art, such as RUSTLE, CLICK, VRRR, THUD or a long AAARGH outside any bubble: they stay as drawn), unreadable text, scanlation credits, translator notes, URLs, watermarks, the series title or logo, and anything that is not story text.
 - The glossary is binding: use its {name} for every term it lists (adapting only plural, gender and articles), its {informal}/{formal}, and its notes.
-Return every id exactly once.
+Return every block number exactly once: in blocks or in skip.
 
 """
 
@@ -441,7 +442,8 @@ GLOSSARY_RULES = """Also return what this chapter adds to the glossary, leaving 
 - address: who says {informal} or {formal} to whom, only when the text makes both the speaker and the listener certain."""
 
 LEARN_SYSTEM = """You build the glossary of a manga series translated from English into {prompt}.
-You receive one finished chapter as English/{name} pairs, in reading order. The English is raw OCR.
+You receive one finished chapter in reading order, one line per block: the English, a tab, then the {name}. The English
+is raw OCR.
 """
 
 
@@ -472,8 +474,20 @@ def schema(lang, blocks=True):
               "address": {"type": "array", "items": record(
                   speaker=text, listener=text, form={"type": "string", "enum": list(LANGUAGES[lang]["forms"])})}}
     if blocks:
-        fields["blocks"] = {"type": "array", "items": record(id=text, text=text, skip={"type": "boolean"})}
+        number = {"type": "integer"}
+        fields["blocks"] = {"type": "array", "items": record(id=number, text=text)}
+        fields["skip"] = {"type": "array", "items": number}
     return record(**fields)
+
+
+def one_line(text):
+    """A text as one line of a prompt: line breaks written \\n, tabs and runs of spaces as one space."""
+    return " ".join(text.replace("\n", "\\n").split())
+
+
+def pairs(lines):
+    """English, a tab, then the translation: one line each. Fewer tokens than JSON."""
+    return "\n".join(f"{one_line(line['en'])}\t{one_line(line['text'])}" for line in lines)
 
 
 def claude_problem(message):
@@ -529,12 +543,17 @@ def translate(blocks, before, glossary, chapter, model):
     todo = [{"id": b["id"], "en": b["text"], "bubble": bool(b.get("bubble"))} for b in blocks]
     context = ""
     if before:
-        context = ("\n\nAlready translated, just before these blocks (context only, don't return them):\n"
-                   + json.dumps(before, ensure_ascii=False, indent=0))
+        context = ("\n\nAlready translated, just before these blocks (context only, don't return them), English then "
+                   f"{LANGUAGES[glossary.lang]['name']}:\n" + pairs(before))
+    numbered = "\n".join(f"{n}\t{'b' if b['bubble'] else '-'}\t{one_line(b['en'])}" for n, b in enumerate(todo, 1))
     with tempfile.TemporaryDirectory() as empty:
-        data = claude(instructions(SYSTEM, glossary.lang), glossary.prompt() + context + "\n\nBlocks:\n"
-                      + json.dumps(todo, ensure_ascii=False, indent=0), schema(glossary.lang), model, empty)
-    done = {b["id"]: {"text": b["text"].strip(), "skip": b["skip"]} for b in data["blocks"]}
+        data = claude(instructions(SYSTEM, glossary.lang), glossary.prompt([b["en"] for b in todo + before]) + context
+                      + "\n\nBlocks:\n" + numbered, schema(glossary.lang), model, empty)
+    # Claude sees short numbers instead of the ids: fewer tokens both ways.
+    ids = dict(enumerate((b["id"] for b in todo), 1))
+    skipped = {ids[n] for n in data["skip"] if n in ids}
+    done = {ids[b["id"]]: {"text": b["text"].strip(), "skip": False} for b in data["blocks"] if b["id"] in ids}
+    done |= {key: {"text": "", "skip": True} for key in skipped}
     missing = [b["id"] for b in todo if b["id"] not in done]
     if missing:
         print(f"  warning: no translation for {', '.join(missing)}; left in English")
@@ -558,7 +577,8 @@ def retranslate(lines, key, note, glossary, model):
     at = ids.index(key)
     around = [{"en": lines[k]["en"], "text": lines[k]["text"], **({"this_line": True} if k == key else {})}
               for k in ids[max(0, at - 6):at + 7] if k == key or not lines[k]["skip"]]
-    prompt = (glossary.prompt() + "\n\nLines around it, in reading order:\n" + json.dumps(around, ensure_ascii=False, indent=0)
+    texts = [lines[k]["en"] for k in ids[max(0, at - 6):at + 7]]
+    prompt = (glossary.prompt(texts) + "\n\nLines around it, in reading order:\n" + json.dumps(around, ensure_ascii=False, indent=0)
               + "\n\nTranslate this line again:\n"
               + json.dumps({"en": lines[key]["en"], "present": lines[key]["text"], "note": note}, ensure_ascii=False, indent=0))
     answer = {"type": "object", "additionalProperties": False, "required": ["text"], "properties": {"text": {"type": "string"}}}
@@ -635,10 +655,20 @@ class Glossary:
                 (*key, *(json.dumps(self.data[field], ensure_ascii=False) for field in ("notes", "chapters"))))
         self.data["terms"] = dict(sorted(self.data["terms"].items(), key=lambda t: plain(t[0])))
 
-    def prompt(self):
+    def prompt(self, texts=None):
+        """The glossary as Claude gets it. With texts, only the terms they mention: a long series has hundreds."""
         merged = self.merged()
-        shown = {k: merged[k] for k in ("series", "notes", "address", "terms")}
-        return "Glossary:\n" + json.dumps(shown, ensure_ascii=False, indent=0)
+        terms = merged["terms"] if texts is None else mentioned(merged["terms"], texts)
+        out = [f"Glossary of the series {one_line(self.series)}:" if self.series else "Glossary:"]
+        if merged["notes"]:
+            out += ["Notes:", *(f"- {one_line(note)}" for note in merged["notes"])]
+        if merged["address"]:
+            out += ["Forms of address, speaker -> listener: form", *(f"{one_line(pair)}: {form}"
+                                                                     for pair, form in merged["address"].items())]
+        if terms:
+            out += [f"Terms, English then {LANGUAGES[self.lang]['name']}:", pairs({"en": en, "text": text}
+                                                                                    for en, text in terms.items())]
+        return "\n".join(out)
 
     def add(self, found, chapter):
         with self.editing() as data:
@@ -662,14 +692,29 @@ class Glossary:
 
     def learn(self, translation, chapter, model):
         """Take terms from a chapter translated (and maybe corrected by hand) earlier."""
-        pairs = [{"en": t["en"], "text": t["text"]} for t in translation.values() if not t["skip"] and t["text"]]
+        lines = [t for t in translation.values() if not t["skip"] and t["text"]]
         with tempfile.TemporaryDirectory() as empty:
-            self.add(claude(instructions(LEARN_SYSTEM, self.lang), self.prompt() + "\n\nChapter:\n"
-                            + json.dumps(pairs, ensure_ascii=False, indent=0), schema(self.lang, blocks=False), model, empty), chapter)
+            self.add(claude(instructions(LEARN_SYSTEM, self.lang), self.prompt([t["en"] for t in lines]) + "\n\nChapter:\n"
+                            + pairs(lines), schema(self.lang, blocks=False), model, empty), chapter)
 
     def check(self, translation):
         """Lines whose English has a glossary term but whose translation doesn't: [(id, en, term, line)]."""
         return check_terms(self.merged()["terms"], translation)
+
+
+def mentioned(terms, texts):
+    """The terms whose English is in the texts. One of its uncommon words is enough: OCR may misspell the others,
+    and sending a term too many costs less than missing one."""
+    seen = set()
+    for text in texts:
+        for word in re.findall(r"\w+", plain(text)):
+            seen |= {word, word.removesuffix("s"), word.removesuffix("es")}
+
+    def found(en):
+        words = re.findall(r"\w+", plain(en))
+        uncommon = [w for w in words if w not in ENGLISH] or words
+        return not words or any(w in seen or w.removesuffix("s") in seen for w in uncommon)
+    return {en: text for en, text in terms.items() if found(en)}
 
 
 def check_terms(terms, translation):
