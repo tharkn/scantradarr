@@ -10,7 +10,7 @@ import sqlite3
 
 import config
 
-VERSION = 1
+VERSION = 2  # 2: lettering.align
 TABLES = {
     "state": "key TEXT PRIMARY KEY, value TEXT NOT NULL",
     # the queue and its history; data is the whole item in JSON
@@ -29,8 +29,9 @@ TABLES = {
     "checks": "file TEXT, language TEXT, block TEXT, kind TEXT, text TEXT NOT NULL, fine INTEGER NOT NULL, "
               "PRIMARY KEY (file, language, block, kind)",
     # how the user wants a line lettered: small is 1 to let it go under the usual sizes, turn is 0, 90 or -90 degrees
+    # (or STACKED in translate.py), align is center, left or justify, or empty for as in the original
     "lettering": "file TEXT, language TEXT, block TEXT, small INTEGER NOT NULL, turn INTEGER NOT NULL, "
-                 "PRIMARY KEY (file, language, block)",
+                 "align TEXT NOT NULL DEFAULT '', PRIMARY KEY (file, language, block)",
     "address": "series TEXT, language TEXT, pair TEXT, form TEXT NOT NULL, PRIMARY KEY (series, language, pair)",
 }
 LOCK = 7226872  # PostgreSQL: one writer at a time, as SQLite does by itself
@@ -99,6 +100,8 @@ class Database:
             version = run("SELECT value FROM state WHERE key = 'version'")
             if version and int(version[0][0]) > VERSION:
                 raise Unavailable("The database was made by a newer version of the app. Update the app.")
+            if version and int(version[0][0]) < VERSION:
+                upgrade(run, int(version[0][0]))
             if not version:
                 if server and self.file.exists():
                     self.copy_sqlite(run)
@@ -111,9 +114,17 @@ class Database:
             there = {name for name, in old("SELECT name FROM sqlite_master WHERE type = 'table'")}
             for name in TABLES:
                 rows = old(f"SELECT * FROM {name}") if name in there else []
-                if rows:
-                    run.many(f"INSERT INTO {name} VALUES ({', '.join('?' * len(rows[0]))})", rows)
+                if rows:  # by name: a file of an older version has fewer columns, the others take their default
+                    columns = ", ".join(row[1] for row in old(f"PRAGMA table_info({name})"))
+                    run.many(f"INSERT INTO {name} ({columns}) VALUES ({', '.join('?' * len(rows[0]))})", rows)
         print(f"Database: copied {self.file} into PostgreSQL. The file is not used any more.", flush=True)
+
+
+def upgrade(run, version):
+    """Convert what an older version of the app left, in the transaction that creates the tables."""
+    if version < 2:
+        run("ALTER TABLE lettering ADD COLUMN align TEXT NOT NULL DEFAULT ''")
+    run("UPDATE state SET value = ? WHERE key = 'version'", (str(VERSION),))
 
 
 class Run:

@@ -659,11 +659,14 @@ def test_smaller_lettering_is_a_choice_per_line(client, done):
         return client.put("/api/review", json={"path": done, "page": "001.jpg", "lines": {"001-1": {"text": "Salut", "skip": False, "small": small, "turn": turn}}})
     assert not line()["small"] and line()["turn"] == 0
     assert save(True).status_code == 200 and line()["small"]
-    assert client.web.T.load_lettering("A - Ch. 0001", "fr") == {"001-1": {"small": True, "turn": 0}}
+    assert client.web.T.load_lettering("A - Ch. 0001", "fr") == {"001-1": {"small": True, "turn": 0, "align": ""}}
     save(False, -90)
     assert not line()["small"] and line()["turn"] == -90
     assert save(False, 45).status_code == 422 and line()["turn"] == -90
     assert save(False, client.web.T.STACKED).status_code == 200 and line()["turn"] == client.web.T.STACKED
+    aligned = client.put("/api/review", json={"path": done, "page": "001.jpg", "lines": {"001-1": {"text": "Salut", "align": "justify"}}})
+    assert aligned.status_code == 200 and line()["align"] == "justify" and line()["turn"] == 0
+    assert client.put("/api/review", json={"path": done, "page": "001.jpg", "lines": {"001-1": {"text": "Salut", "align": "right"}}}).status_code == 422
     save(False)
     assert client.web.T.load_lettering("A - Ch. 0001", "fr") == {}
 
@@ -671,7 +674,7 @@ def test_smaller_lettering_is_a_choice_per_line(client, done):
 def test_smaller_lettering(load, monkeypatch):
     import numpy as np
     T, asked, fits = load(SCANTRADARR_NO_LOGIN="1").T, [], [True]
-    def layout(text, block, allowed, largest, lang, smallest=13, face=None, scale=1):
+    def layout(text, block, allowed, largest, lang, smallest=13, face=None, scale=1, align="center"):
         asked.append((largest, smallest))
         return (30 if len(asked) % 2 else largest), ["x"], 20, 10, 9, fits[0]
     monkeypatch.setattr(T, "layout", layout)
@@ -691,7 +694,7 @@ def test_smaller_lettering(load, monkeypatch):
 def test_lettering_sizes_grow_with_the_scan(load, monkeypatch):
     import numpy as np
     T, asked, fits = load(SCANTRADARR_NO_LOGIN="1").T, [], [True]
-    def layout(text, block, allowed, largest, lang, smallest=13, face=None, scale=1):
+    def layout(text, block, allowed, largest, lang, smallest=13, face=None, scale=1, align="center"):
         asked.append((largest, smallest))
         return largest, ["x"], 20, 10, 9, fits[0]
     monkeypatch.setattr(T, "layout", layout)
@@ -773,6 +776,128 @@ def test_letters_can_stand_one_under_the_other(load):
         return T.layout_stacked(T.typography(text, "fr"), block, space, 30, "fr")[1]
     assert stacked("Li li ??!?!") == ["L", "I", "", "L", "I", "??!?!"], "marks that follow each other share a line"
     assert stacked("Euh... !") == ["E", "U", "H", "…!"] and stacked("« Ah, oh »") == ["«", "A", "H", ",", "", "O", "H", "»"]
+
+
+def test_alignment_follows_the_original(load):
+    T = load(SCANTRADARR_NO_LOGIN="1").T
+    def block(*lines, bubble=None):
+        return {"bubble": bubble, "lines": [list(line) for line in lines]}
+    prose = block((100, 10, 900, 40), (102, 50, 898, 80), (101, 90, 500, 120))
+    one_line = block((104, 200, 600, 230))
+    centred = block((300, 300, 700, 330), (250, 340, 750, 370), (350, 380, 650, 410))
+    blocks = [prose, one_line, centred, block((100, 500, 900, 530), (100, 540, 400, 570), bubble=[0, 480, 1000, 600])]
+    assert [T.alignment(b, blocks, 1000) for b in blocks] == ["justify", "left", "center", "center"], \
+        "a margin others share: left; full lines that end together too: justified; a bubble stays centred"
+    ragged = block((100, 10, 700, 40), (102, 50, 880, 80), (101, 90, 500, 120))
+    assert T.alignment(ragged, [ragged, one_line], 1000) == "left"
+
+
+def test_a_box_of_prose_is_read_as_its_paragraphs(load):
+    T = load(SCANTRADARR_NO_LOGIN="1").T
+    def line(top, right=900):
+        return (f"line at {top}", 0.9, [100, top, right, top + 30])
+    box = [90, 0, 910, 500]
+    prose = [line(10), line(50, 400), line(150), line(190), line(230, 300), line(330), line(450, 500)]
+    short = [100, 380, 600, 420]  # a paragraph the detector found apart, between two lines of this box
+    parts = T.paragraphs(prose, box, [short, [950, 0, 990, 500]], None)
+    assert [[l[2][1] for l in lines] for _, lines in parts] == [[10, 50], [150, 190, 230], [330], [450]], \
+        "at a gap of a line, and where another text lies between, not beside"
+    assert parts[0][0] == [94, 4, 906, 86] and parts[-1][0] == [94, 444, 506, 486], "each its own box, inside the first"
+    assert T.paragraphs(prose, box, [short], [0, 0, 1000, 600]) == [([94, 4, 906, 366], prose[:6]), ([94, 444, 506, 486], prose[6:])], \
+        "in a bubble, only a text in between splits it"
+    tight = [line(10), line(45), line(80, 300)]
+    assert T.paragraphs(tight, box, [], None) == [(box, tight)] and T.paragraphs([], box, [], None) == [(box, [])]
+
+
+def test_prose_has_room_up_to_its_margin_and_the_next_text(load):
+    T = load(SCANTRADARR_NO_LOGIN="1").T
+    def block(box, *lines, bubble=None):
+        return {"box": box, "bubble": bubble, "lines": [list(l) for l in lines]}
+    short = block([100, 100, 400, 140], (102, 105, 398, 135))
+    long = block([100, 200, 900, 280], (101, 205, 900, 235), (100, 245, 600, 275))
+    side = block([700, 300, 990, 400], (700, 300, 990, 400))
+    low = block([100, 320, 500, 360], (100, 325, 500, 355))
+    blocks = [short, long, side, low]
+    assert T.column(short, blocks, 1000, 1500) == [100, 100, 900, 192], "to the right margin, to just above the next text"
+    assert T.column(low, blocks, 1000, 1500) == [100, 320, 690, 420], "never reaching a text beside it"
+    bubbled = block([100, 100, 400, 140], (102, 105, 398, 135), bubble=[0, 0, 500, 200])
+    assert T.column(bubbled, [bubbled, long], 1000, 1500) == [100, 100, 400, 140]
+
+
+def test_prose_is_lettered_flush_left_or_justified(load, monkeypatch):
+    import numpy as np
+    T = load(SCANTRADARR_NO_LOGIN="1").T
+    monkeypatch.setattr(T, "text_probability", lambda *_: None)
+    monkeypatch.setattr(T, "letters_on_art", lambda *_: None)
+    page = np.full((400, 600, 3), 255, np.uint8)
+    block = {"id": "1", "box": [40, 40, 560, 360], "bubble": None, "text": "x", "lines": [[40, 40, 560, 70]]}
+    words = {"1": {"text": "Une assez longue phrase qui tient sur plusieurs lignes de cette colonne, "
+                           "avec des mots de longueurs différentes pour voir les bords.", "skip": False}}
+    for align in ("left", "justify"):
+        image, tight = T.letter(page, [block], words, None, "fr", {"1": {"align": align}})
+        dark = np.asarray(image.convert("L")) < 128
+        rows = dark.any(axis=1)
+        starts = np.flatnonzero(rows[1:] & ~rows[:-1]) + 1
+        ends = np.flatnonzero(rows[:-1] & ~rows[1:]) + 1
+        bands = [dark[a:b].any(axis=0).nonzero()[0] for a, b in zip(starts, ends) if b - a > 8]  # not accents alone
+        assert not tight and len(bands) >= 3
+        assert all(abs(band[0] - 40) <= 4 for band in bands), f"{align}: every line starts at the left edge"
+        rights = [band[-1] for band in bands[:-1]]
+        if align == "justify":
+            assert all(right >= 550 for right in rights) and bands[-1][-1] < 540, "full lines reach the right edge"
+        else:
+            assert min(rights) < 540, "flush left: a ragged right edge"
+    assert T.typography("C'était quoi, ça ?! »", "fr").endswith("?!\u00a0»")
+
+
+def test_a_page_is_read_again_keeping_what_was_where_it_was(client, done, tmp_path, monkeypatch):
+    T, stem = client.web.T, "A - Ch. 0001"
+    chapter = T.Chapter(tmp_path / "lib" / done)
+    old = [{"id": "001-1", "box": [10, 10, 50, 50], "bubble": None, "text": "Hello Hero", "confidence": 1, "lines": [[10, 10, 50, 20]]},
+           {"id": "001-2", "box": [5, 60, 55, 85], "bubble": None, "text": "Two paragraphs", "confidence": 1, "lines": [[5, 60, 55, 70], [5, 75, 55, 85]]}]
+    chapter.save("fr", {"001-1": {"en": "Hello Hero", "text": "Salut", "skip": False}, "001-2": {"en": "Two paragraphs", "text": "Deux", "skip": False}},
+                 {"001.jpg": old, "002.jpg": []})
+    chapter.save("de", {"001-1": {"en": "Hello Hero", "text": "Hallo", "skip": False}, "001-2": {"en": "Two paragraphs", "text": "Zwei", "skip": False}})
+    T.set_lettering(stem, "fr", {"001-1": {"small": True, "turn": 0, "align": "left"}, "001-2": {"small": True, "turn": 0}})
+    with T.DB.writing() as run:
+        T.flag(run, stem, "fr", "glossary", {"001-1": "Salut", "001-2": "Deux"}, fine=1)
+    fresh = [{"id": "001-1", "box": [10, 10, 50, 50], "bubble": None, "text": "Hello, Hero!", "confidence": 1, "lines": [[10, 10, 50, 20]]},
+             {"id": "001-2", "box": [5, 60, 55, 70], "bubble": None, "text": "Two", "confidence": 1, "lines": [[5, 60, 55, 70]]},
+             {"id": "001-3", "box": [5, 75, 55, 85], "bubble": None, "text": "paragraphs", "confidence": 1, "lines": [[5, 75, 55, 85]]}]
+    asked = []
+
+    def claude(system, prompt, *_, **__):
+        asked.append(blocks_of(prompt))
+        return {"blocks": [{"id": int(n), "text": "fr " + en} for n, _, en in (line.split("\t") for line in blocks_of(prompt))],
+                "skip": [], "terms": [], "address": []}
+    monkeypatch.setattr(T, "analyse", lambda pages, keys, net, model, tick=None: {name: [dict(b) for b in fresh] for name in pages})
+    monkeypatch.setattr(T, "claude", claude)
+    monkeypatch.setattr(T, "letter", lambda page, blocks, *_: (Image.fromarray(page), []))
+    T.read_again(chapter.path, tmp_path / "out_fr" / done, ["001.jpg"], "m", lambda name: None, "fr")
+    lines = T.load_lines(stem, "fr")
+    assert list(lines) == ["001-1", "001-2", "001-3"], "in reading order"
+    assert lines["001-1"] == {"en": "Hello, Hero!", "text": "Salut", "skip": False}, "found where it was: its translation, the English read now"
+    assert lines["001-2"]["text"] == "fr Two" and lines["001-3"]["text"] == "fr paragraphs"
+    assert asked == [["1\t-\tTwo", "2\t-\tparagraphs"]], "one request, only for what is new"
+    assert T.load_lines(stem, "de") == {"001-1": {"en": "Hello, Hero!", "text": "Hallo", "skip": False}}, "every language follows"
+    assert T.load_lettering(stem, "fr") == {"001-1": {"small": True, "turn": 0, "align": "left"}}
+    with T.DB.reading() as run:
+        assert run("SELECT block, kind, fine FROM checks WHERE file = ? AND kind = 'glossary'", (stem,)) == [("001-1", "glossary", 1)], \
+            "what was accepted stays accepted"
+    assert [b["text"] for b in T.Chapter(chapter.path).analysis["001.jpg"]] == ["Hello, Hero!", "Two", "paragraphs"]
+
+
+def test_a_page_can_be_read_again_from_review(client, done):
+    queue = client.web.queue
+    queue.pause("Claude plan limit")
+    ask = lambda page: client.post("/api/review/read-again", json={"path": done, "page": page})
+    assert ask("001.jpg").status_code == 200 and ask("002.jpg").status_code == 200
+    assert [(i["path"], i["pages"]) for i in queue.items] == [(done, ["001.jpg", "002.jpg"])], "one item, its pages together"
+    assert ask("nope.jpg").status_code == 404
+    assert client.post("/api/review/read-again", json={"path": "A/A - Vol. 03.cbz", "page": "001.jpg"}).status_code == 404, "not translated yet"
+    queue.items.clear()
+    queue.add([done])
+    assert ask("001.jpg").status_code == 409, "the whole file is waiting already"
 
 
 def test_a_line_can_be_asked_again(client, done, monkeypatch):
@@ -1404,6 +1529,25 @@ def test_sqlite_unless_postgres_is_configured(tmp_path, monkeypatch):
     assert base.configured() == {"host": "pg", "port": 5432, "database": "scantradarr", "user": "scantradarr", "password": "a b"}
     monkeypatch.setenv("SCANTRADARR_DATABASE", "null")
     assert base.configured() is None, "translate.py uses what the web app uses"
+
+
+def test_an_older_database_is_converted(tmp_path, monkeypatch):
+    monkeypatch.delenv("SCANTRADARR_DATABASE", raising=False)
+    with db.connect_sqlite(tmp_path / "scantradarr.db", True) as run:  # what version 1 created
+        run("CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        run("CREATE TABLE lettering (file TEXT, language TEXT, block TEXT, small INTEGER NOT NULL, turn INTEGER NOT NULL, "
+            "PRIMARY KEY (file, language, block))")
+        run("INSERT INTO state VALUES ('version', '1')")
+        run("INSERT INTO lettering VALUES ('f', 'fr', 'b', 1, 90)")
+    monkeypatch.setattr(db, "connect_postgres", lambda server, write: db.connect_sqlite(tmp_path / "server.db", write))
+    server = db.Database(tmp_path, tmp_path / "config.yaml")
+    assert server.use({"host": "pg"}), "a new PostgreSQL takes over a file of version 1"
+    with server.reading() as run:
+        assert run("SELECT small, turn, align FROM lettering") == [(1, 90, "")]
+    base = db.Database(tmp_path, tmp_path / "config.yaml")
+    with base.reading() as run:
+        assert run("SELECT small, turn, align FROM lettering") == [(1, 90, "")]
+        assert run("SELECT value FROM state WHERE key = 'version'") == [(str(db.VERSION),)]
 
 
 @pytest.mark.parametrize("text, words", [("postgres:", "at least a host"), ("postgres: {port: 1}", "at least a host"), ("postgres: {host: a, name: b}", "unknown setting name under postgres"),

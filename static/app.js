@@ -325,11 +325,12 @@ async function activityScreen(tab) {
     const label = `${i.series} ${i.label}`, shown = open.has(i.id);
     const row = h("tr", {},
       h("td", {}, i.state === "done" && !i.linked ? h("a", { href: reviewLink(i.path) }, label) : label, i.message && h("div.problem", {}, i.message)),
-      h("td.status", {}, pill(...(i.redraw && i.state === "running" ? ["Redrawing", "blue"] : i.redraw && i.state === "done" ? ["Redrawn", "green"] : pills[i.linked ? "linked" : i.state]))),
+      h("td.status", {}, pill(...(i.redraw && i.state === "running" ? ["Redrawing", "blue"] : i.redraw && i.state === "done" ? ["Redrawn", "green"]
+        : i.pages && i.state === "running" ? ["Reading again", "blue"] : i.pages && i.state === "done" ? ["Read again", "green"] : pills[i.linked ? "linked" : i.state]))),
       history ? h("td.when.dim", {}, i.finished ? new Date(i.finished * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "") : h("td.bar", {}, bar(i)),
       h("td.acts", {}, h("div", {},
         i.state === "done" && !i.linked && iconButton("edit", `Review ${label}`, { href: reviewLink(i.path) }),
-        i.state === "failed" && iconButton("redo", `Try ${label} again`, { onclick: attempt(async () => { draw(await api("/api/queue", "POST", { paths: [i.path], redraw: !!i.redraw })); toast("Added to the queue"); }) }),
+        i.state === "failed" && iconButton("redo", `Try ${label} again`, { onclick: attempt(async () => { draw(await api("/api/queue", "POST", { paths: [i.path], redraw: !!i.redraw, pages: i.pages })); toast("Added to the queue"); }) }),
         i.log.length > 0 && iconButton("log", `Log of ${label}`, { "aria-expanded": String(shown), onclick: () => { shown ? open.delete(i.id) : open.add(i.id); snapshot = ""; load().catch(() => {}); } }),
         (i.state === "waiting" || i.state === "running") && iconButton("close", `${i.state === "running" ? "Stop" : "Remove"} ${label}`, { onclick: (e) => (i.state === "waiting" || confirm("Stop this translation? Finished parts are kept.")) && act(`/api/queue/${i.id}`, "DELETE", i.state === "running" ? "Stopped" : "Removed")(e) }))));
     return shown ? [row, h("tr.log", {}, h("td", { colSpan: 4 }, h("pre", {}, i.log.join("\n"))))] : [row];
@@ -388,7 +389,7 @@ async function checkScreen() {
       !kind.value && data.stopped && h("div.notice", {}, h("p", {}, h("strong", {}, "The queue is stopped. "), data.stopped), h("a.btn", { href: "/activity" }, "Open the queue")),
       !kind.value && data.failed.length > 0 && h("section", {}, h("h2.group", {}, "Failed"), h("table.files", {}, h("tbody", {}, data.failed.map((i) => h("tr", {},
         h("td", {}, `${i.series} ${i.label}`, h("div.problem", {}, i.message)),
-        h("td.decide", {}, h("div", {}, h("button.btn.small", { onclick: attempt(async () => { showCount(await api("/api/queue", "POST", { paths: [i.path], redraw: !!i.redraw })); await load(); toast("Added to the queue"); }) }, "Try again"),
+        h("td.decide", {}, h("div", {}, h("button.btn.small", { onclick: attempt(async () => { showCount(await api("/api/queue", "POST", { paths: [i.path], redraw: !!i.redraw, pages: i.pages })); await load(); toast("Added to the queue"); }) }, "Try again"),
           h("button.btn.small", { onclick: attempt(async () => { await api(`/api/queue/${i.id}/seen`, "POST"); await load(); }) }, "Dismiss")))))))),
       ...files.map((f) => h("section", {}, h("h2.group", {}, h("a", { href: seriesLink(f.series) }, f.series), ` ${f.label}`, h("span.dim", {}, count(f.lines.length, "line")),
         f.lines.length > 1 && h("button.btn.small", { onclick: (event) => confirm(`Accept ${count(f.lines.length, "line")} of ${f.series} ${f.label} as they are?`) && fine(f, f.lines)(event) }, "All fine")),
@@ -502,6 +503,12 @@ async function reviewScreen(path, number, asked) {
       api("/api/attention").then(showChecks, () => {});
     } finally { sheets.translated.classList.remove("busy"); save.textContent = "Save and redraw page"; setTimeout(() => (save.disabled = !dirty())); }
   }) }, "Save and redraw page");
+  const readAgain = h("button.btn", { onclick: attempt(async () => {
+    if (dirty()) throw new Error("Save your changes first.");
+    if (!confirm("Read this page again? Text found where it was keeps its translation and your corrections. The rest is translated again, which uses your Claude plan. The page is redrawn when it is done.")) return;
+    showCount(await api("/api/review/read-again", "POST", { path, page: page.name }));
+    toast("Added to the queue");
+  }) }, icon("redo"), "Read page again");
 
   function choose(id, from) {
     on = id;
@@ -548,12 +555,14 @@ async function reviewScreen(path, number, asked) {
       const text = h("textarea", { id: `text-${line.id}`, rows: 1, lang: data.language }), keep = h("input", { type: "checkbox", id: `skip-${line.id}` });
       const small = h("input", { type: "checkbox", id: `small-${line.id}` });
       const turn = h("select", { id: `turn-${line.id}` }, [[0, "Horizontal"], [90, "Vertical, reads upwards"], [-90, "Vertical, reads downwards"], [1, "Letters one under the other"]].map(([value, name]) => h("option", { value: String(value) }, name)));
-      text.value = line.text; keep.checked = line.skip; small.checked = line.small; turn.value = String(line.turn);
+      const align = h("select", { id: `align-${line.id}` }, [["", "As in the original"], ["center", "Centred"], ["left", "Left"], ["justify", "Justified"]].map(([value, name]) => h("option", { value }, name)));
+      text.value = line.text; keep.checked = line.skip; small.checked = line.small; turn.value = String(line.turn); align.value = line.align;
       const row = h("div.line", { "data-line": line.id, onfocusin: () => on !== line.id && choose(line.id, "list") },
         h("label", { for: text.id }, line.en), text,
         h("div.under", {}, keep, h("label", { for: keep.id }, "Leave in English")),
         h("div.under", {}, small, h("label", { for: small.id }, "Smaller lettering")),
         h("div.under", {}, h("label", { for: turn.id }, "Text direction"), turn),
+        h("div.under", {}, h("label", { for: align.id }, "Alignment"), align),
         line.warning && h("p.warning", {}, line.warning, h("button.btn.small", { onclick: attempt(async () => {
           await linesAreFine(path, [line.id]);
           line.warning = null;
@@ -564,8 +573,8 @@ async function reviewScreen(path, number, asked) {
         again(line, () => text, () => changed()));
       const changed = () => {
         row.classList.toggle("skip", keep.checked);
-        if (text.value.trim() === line.text && keep.checked === line.skip && small.checked === line.small && Number(turn.value) === line.turn) delete edits[line.id];
-        else edits[line.id] = { text: text.value, skip: keep.checked, small: small.checked, turn: Number(turn.value) };
+        if (text.value.trim() === line.text && keep.checked === line.skip && small.checked === line.small && Number(turn.value) === line.turn && align.value === line.align) delete edits[line.id];
+        else edits[line.id] = { text: text.value, skip: keep.checked, small: small.checked, turn: Number(turn.value), align: align.value };
         save.disabled = !dirty();
       };
       for (const kind of ["pointerdown", "input", "blur"]) text.addEventListener(kind, () => delete text.dataset.untouched);
@@ -573,10 +582,11 @@ async function reviewScreen(path, number, asked) {
       keep.addEventListener("change", changed);
       small.addEventListener("change", changed);
       turn.addEventListener("change", changed);
+      align.addEventListener("change", changed);
       row.classList.toggle("skip", line.skip);
       row.classList.toggle("on", line.id === on);
       return row;
-    }), page.lines.length ? h("div.save", {}, save) : h("p.line", {}, "No English text was found on this page."));
+    }), ...(page.lines.length ? [] : [h("p.line", {}, "No English text was found on this page.")]), h("div.save", {}, page.lines.length > 0 && save, readAgain));
   }
 
   /* A lens follows the mouse over a page and shows the same spot, magnified, on both pages. */

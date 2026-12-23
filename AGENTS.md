@@ -45,8 +45,8 @@ screens you did not change must be identical. No error in the console, no sidewa
 - A file already in the target language is hardlinked, not translated.
 - Don't add a language unless the owner asks. Never write "French" in the code or the screens: take the name, the forms
   of address and the code from `languages.py`.
-- Changing a table needs a higher `VERSION` in `db.py` and a conversion of what exists: translations cost the owner plan
-  usage.
+- Changing a table needs a higher `VERSION` in `db.py` and a conversion of what exists in `upgrade()`: translations
+  cost the owner plan usage.
 - SQL must run on SQLite and PostgreSQL: `?` placeholders, `ON CONFLICT`, no feature of only one. Run the tests on both.
 - Every path and series name that comes from the browser is checked to stay inside its folder.
 - A setting of the Settings screen lives in `config.yaml`: add it to `config.py` (list and commented template), and write it

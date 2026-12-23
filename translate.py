@@ -76,6 +76,7 @@ LAMA_PIXELS = 1_000_000  # largest window LaMa erases at once: about 1 GB of mem
 IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".avif"}
 NBSP = "\u00a0"
 STACKED = 1  # a turn that is no turn: upright letters one under the other, read from top to bottom
+ALIGNMENTS = ("", "center", "left", "justify")  # "": as in the original, see alignment()
 PLAN_LIMIT = 75  # exit code: the Claude plan is used up for now, run again later
 
 
@@ -258,14 +259,46 @@ def own_crop(page, box, bubble, others, pad):
     return crop, x1, y1
 
 
-def ocr(page, box, bubble=None, others=()):
-    """English lines in a box: (text, mean confidence, line boxes on the page)."""
+def read_lines(page, box, bubble=None, others=()):
+    """English lines in a box, top to bottom: [(text, confidence, line box on the page)]."""
     crop, x1, y1 = own_crop(page, box, bubble, others, 10)
     found = (read_vision if Vision else read_rapid)(crop)
-    lines = [(text, sure, [int(x1 + a), int(y1 + b), int(x1 + c), int(y1 + d)]) for text, sure, (a, b, c, d) in found]
+    return [(text, sure, [int(x1 + a), int(y1 + b), int(x1 + c), int(y1 + d)]) for text, sure, (a, b, c, d) in found]
+
+
+def joined(lines):
+    """(text, mean confidence, line boxes) of some lines."""
     text = " ".join(l[0] for l in lines).strip()
-    confidence = float(np.mean([l[1] for l in lines])) if lines else 0.0
-    return text, confidence, [l[2] for l in lines]
+    return text, float(np.mean([l[1] for l in lines])) if lines else 0.0, [l[2] for l in lines]
+
+
+def ocr(page, box, bubble=None, others=()):
+    """English lines in a box: (text, mean confidence, line boxes on the page)."""
+    return joined(read_lines(page, box, bubble, others))
+
+
+def paragraphs(lines, box, others, bubble):
+    """The lines of one detected box, split into [(box, lines)] where another text lies between two of them, or, outside
+    a bubble, where they are a line's height apart: on a page of prose the detector can take in most of the page,
+    around the short paragraphs it found apart. A box without such a break comes back whole."""
+    if len(lines) < 2:
+        return [(box, lines)]
+    height = float(np.median([l[2][3] - l[2][1] for l in lines]))
+    runs = [[lines[0]]]
+    for line in lines[1:]:
+        above = runs[-1][-1][2]
+        middle, top = (above[1] + above[3]) / 2, (line[2][1] + line[2][3]) / 2
+        between = any(middle < (o[1] + o[3]) / 2 < top and o[0] < box[2] and o[2] > box[0] for o in others)
+        if between or (bubble is None and line[2][1] - above[3] > 0.9 * height):
+            runs.append([line])
+        else:
+            runs[-1].append(line)
+    if len(runs) == 1:
+        return [(box, lines)]
+    pad = round(0.2 * height)
+    return [([max(box[0], min(l[2][0] for l in run) - pad), max(box[1], min(l[2][1] for l in run) - pad),
+              min(box[2], max(l[2][2] for l in run) + pad), min(box[3], max(l[2][3] for l in run) + pad)], run)
+            for run in runs]
 
 
 def read_vision(crop):
@@ -363,9 +396,11 @@ def analyse(pages, keys, net, model, tick=lambda: None):
         blocks = []
         for box in texts:
             owner = bubble_of(box, bubbles)
-            text, confidence, lines = ocr(page, box, owner, [t for t in texts if t is not box])
-            blocks.append({"box": box, "bubble": owner, "text": text,
-                           "confidence": round(confidence, 2), "lines": lines})
+            others = [t for t in texts if t is not box]
+            for part, found in paragraphs(read_lines(page, box, owner, others), box, others, owner):
+                text, confidence, lines = joined(found)
+                blocks.append({"box": part, "bubble": owner, "text": text,
+                               "confidence": round(confidence, 2), "lines": lines})
         out[name] = reading_order(blocks)
         for i, block in enumerate(out[name], 1):
             block["id"] = f"{keys[name]}-{i}"
@@ -997,8 +1032,9 @@ def hyphenated(text, lang):
                 yield text[:cut] + "\x01" + text[cut:]
 
 
-def layout(text, block, allowed, largest, lang, smallest=SMALLEST, face=FONT, scale=1):
+def layout(text, block, allowed, largest, lang, smallest=SMALLEST, face=FONT, scale=1, align="center"):
     """Biggest lettering that fits; splits words only when that clearly helps."""
+    place = PLACES[align]
     best = place(text, block, allowed, largest, smallest, face, scale)
     hyphens = re.sub(r"(?<=\w{3})-(?=\w)", "-\x00", text)
     for options in ([hyphens] if hyphens != text else [], hyphenated(hyphens, lang)):
@@ -1072,6 +1108,74 @@ def place(text, block, allowed, largest, smallest, face, scale=1):
     return smallest, lines, (x1 + x2) / 2, (y1 + y2) / 2 - step * len(lines) / 2, step, False
 
 
+def place_column(text, block, allowed, largest, smallest, face, scale=1, justify=False):
+    """Like place(), but lines start at the left edge of the original text and wrap at its width, as prose is set.
+    A line that ends a paragraph, not the last one, ends with \n: justified lettering doesn't stretch it."""
+    x1, y1, x2, y2 = block["box"]
+    width, fits = x2 - x1, room(allowed)
+    reach = max(12 * scale, (y2 - y1) * 0.25)
+    tops = sorted((y1 + j * reach / 3 for j in range(-3, 4)), key=lambda top: abs(top - y1))
+
+    def column(font):
+        lines, widths = [], []
+        for part in text.split("\n"):
+            mine = wrap(part, font, width + 0.5)
+            widths += [width if justify and line.count(" ") else font.getlength(line) for line in mine[:-1]]
+            widths.append(font.getlength(mine[-1]))
+            lines += mine[:-1] + [mine[-1] + "\n"]
+        lines[-1] = lines[-1][:-1]
+        return lines, widths
+
+    for size in [*range(largest, smallest, -max(1, round(scale))), smallest]:
+        font = ImageFont.truetype(str(face), size)
+        step = size * 1.08
+        lines, widths = column(font)
+        if max(widths) > width + 1:
+            continue  # a word longer than the column
+        for top in tops:
+            if all(fits(x1, top + i * step, x1 + lw, top + (i + 1) * step) for i, lw in enumerate(widths)):
+                return size, lines, x1, top, step, True
+    return smallest, column(ImageFont.truetype(str(face), smallest))[0], x1, y1, smallest * 1.08, False
+
+
+PLACES = {"center": place, "left": place_column, "justify": functools.partial(place_column, justify=True)}
+
+
+def alignment(block, blocks, width):
+    """How the original sets a text: left when its lines start at a margin that at least three lines outside bubbles
+    share on this page, justify when its lines before the last also end together (a single one at a margin three
+    lines share); center otherwise."""
+    if block["bubble"] or not block["lines"]:
+        return "center"
+    free = [line for b in blocks if not b["bubble"] for line in b["lines"]]
+    near = 0.01 * width
+
+    def shared(x, side, lines=3):
+        return sum(abs(line[side] - x) <= near for line in free) >= lines
+    if not all(shared(line[0], 0) for line in block["lines"]):
+        return "center"
+    before_last = block["lines"][:-1]
+    together = 2 if len(before_last) > 1 else 3
+    return "justify" if before_last and all(shared(line[2], 2, together) for line in before_last) else "left"
+
+
+def column(block, blocks, width, height):
+    """The room of a text set flush left outside bubbles: as wide as the column it starts in (the furthest that lines
+    starting at the same margin reach) and down to the next text, without reaching a text beside it. A translation
+    often runs longer than the English."""
+    if block["bubble"] or not block["lines"]:
+        return block["box"]
+    x1, y1, x2, y2 = block["box"]
+    left, near = min(line[0] for line in block["lines"]), 0.01 * width
+    line_height = float(np.median([line[3] - line[1] for line in block["lines"]]))
+    others = [b["box"] for b in blocks if b is not block]
+    right = max(line[2] for b in blocks if not b["bubble"] for line in b["lines"] if abs(line[0] - left) <= near)
+    right = min([right, width] + [o[0] - near for o in others if o[0] >= x2 and o[1] < y2 and o[3] > y1])
+    bottom = min([y2 + 2 * line_height, height] + [o[1] - 0.25 * line_height for o in others
+                                                    if o[1] >= y2 - near and o[0] < right and o[2] > x1])
+    return [x1, y1, int(max(x2, right)), int(max(y2, bottom))]
+
+
 def layout_stacked(text, block, allowed, largest, lang, smallest=SMALLEST, face=FONT, scale=1):
     """Like layout(), but one letter per line, each upright; marks that follow each other, like ?!, share a line;
     a space leaves a line empty."""
@@ -1099,12 +1203,13 @@ def typography(text, lang):
     if lang == "fr":
         text = re.sub(r"(?<=\d)E\b", "e", text)                   # 5e étage
         text = re.sub(r"(?<=[^\s!?…«(\[]) ?([!?]+|[:;»])", NBSP + r"\1", text)
-        text = text.replace("« ", "«" + NBSP)
+        text = text.replace("« ", "«" + NBSP).replace(" »", NBSP + "»")  # also after ?! and …
     return re.sub(r"(^|\n)… ", r"\1…", text)
 
 
-def lettering(block, allowed, turn, text, lang, usual, small, scale=1):
-    """How to letter one line in the space it has: ({face, allowed}, layout). Sizes in px are multiplied by scale."""
+def lettering(block, allowed, turn, text, lang, usual, small, scale=1, align="center"):
+    """How to letter one line in the space it has: ({face, allowed, align, width}, layout). Sizes in px are multiplied
+    by scale."""
     if turn == STACKED:
         block = {**block, "lines": [[0, 0, 0, min(x2 - x1, y2 - y1)] for x1, y1, x2, y2 in block["lines"]]}
     elif turn:  # lay the line out on a turned copy of the page, then turn the lettering back
@@ -1117,9 +1222,11 @@ def lettering(block, allowed, turn, text, lang, usual, small, scale=1):
     heights = [l[3] - l[1] for l in block["lines"]] or [24]
     largest = int(np.clip(np.median(heights) * LETTER_SIZE, 16 * scale, 54 * scale))
     smallest, allowed_smallest = round(SMALLEST * scale), round(ALLOWED_SMALLEST * scale)
-    face = LOUD if is_loud(block["text"], block["lines"], usual) else FONT
+    if turn == STACKED:
+        align = "center"
+    face = LOUD if align == "center" and is_loud(block["text"], block["lines"], usual) else FONT  # never in prose
     text = typography(text, lang)
-    fit = layout_stacked if turn == STACKED else layout
+    fit = layout_stacked if turn == STACKED else functools.partial(layout, align=align)
     fitted = fit(text, block, allowed, largest, lang, smallest, face, scale)
     if face == LOUD and fitted[0] < 24 * scale:  # too dense to read that small
         face = FONT
@@ -1127,7 +1234,7 @@ def lettering(block, allowed, turn, text, lang, usual, small, scale=1):
     if small:  # a fifth smaller than usual, or for a line too long, as small as it needs
         largest = max(allowed_smallest, int(fitted[0] * 0.8)) if fitted[-1] else smallest
         fitted = fit(text, block, allowed, largest, lang, allowed_smallest, face, scale)
-    return {"face": face, "allowed": allowed}, fitted
+    return {"face": face, "allowed": allowed, "align": align, "width": block["box"][2] - block["box"][0]}, fitted
 
 
 def turned(box, turn, width, height):
@@ -1180,6 +1287,9 @@ def letter(page, blocks, translation, model, lang, options={}):
     height, width = page.shape[:2]
     scale = max(1, min(width, height / PAGE_RATIO) / BASE_SIDE)
     thin = int(THIN_MARGIN * scale) | 1
+    aligns = {b["id"]: options.get(b["id"], {}).get("align") or (
+        alignment(b, blocks, width) if not options.get(b["id"], {}).get("turn") else "center") for b in todo}
+    prose = [line[3] - line[1] for b in todo if aligns[b["id"]] != "center" and not b["bubble"] for line in b["lines"]] or [24]
     for block in todo:
         others = [b["box"] for b in blocks if b is not block]
         bx1, by1, bx2, by2 = block["bubble"] or block["box"]
@@ -1187,10 +1297,15 @@ def letter(page, blocks, translation, model, lang, options={}):
         mine = options.get(block["id"], {})
         turn = mine.get("turn", 0)  # 90: reads from bottom to top, -90: from top to bottom, or STACKED
         rotation = 0 if turn == STACKED else turn
+        align = aligns[block["id"]]
+        if align != "center" and not turn:
+            block = {**block, "box": column(block, blocks, width, height)}
+            if not block["bubble"]:  # one size for a page of prose: as tall as its usual line, not each one's
+                block["lines"] = [[0, 0, 0, float(np.median(prose))]]
         # white around the text first; if the line does not fit like that, as close to the outline as before
         for margin in (roomy, thin):
             how, fitted = lettering(block, free_space(page, block, block["colour"], others, margin), turn,
-                                     translation[block["id"]]["text"], lang, usual, mine.get("small"), scale)
+                                     translation[block["id"]]["text"], lang, usual, mine.get("small"), scale, align)
             if fitted[-1] or margin == thin:
                 break
         (size, lines, cx, top, step, ok), face, allowed = fitted, how["face"], how["allowed"]
@@ -1202,9 +1317,20 @@ def letter(page, blocks, translation, model, lang, options={}):
         stroke = 0 if block["flat"] and ok else max(2, size // 9)
         layer = Image.new("RGBA", (allowed.shape[1], allowed.shape[0])) if rotation else None
         pen = ImageDraw.Draw(layer) if rotation else draw
+        ink = {"font": font, "fill": fill, "stroke_width": stroke, "stroke_fill": edge}
         for i, line in enumerate(lines):
-            pen.text((cx, top + (i + 0.5) * step), line, font=font, fill=fill, anchor="mm",
-                     stroke_width=stroke, stroke_fill=edge)
+            y = top + (i + 0.5) * step
+            if how["align"] == "center":
+                pen.text((cx, y), line, anchor="mm", **ink)
+            elif how["align"] == "left" or line.endswith("\n") or i == len(lines) - 1 or " " not in line:
+                pen.text((cx, y), line.rstrip("\n"), anchor="lm", **ink)
+            else:  # justified: the words spread over the whole width
+                words = line.split(" ")
+                gap = (how["width"] - sum(font.getlength(w) for w in words)) / (len(words) - 1)
+                x = cx
+                for word in words:
+                    pen.text((x, y), word, anchor="lm", **ink)
+                    x += font.getlength(word) + gap
         if rotation:
             layer = layer.rotate(rotation, expand=True)
             image.paste(layer, (0, 0), layer)
@@ -1272,18 +1398,19 @@ def load_pages(file):
 
 
 def load_lettering(file, lang):
-    """{block id: {small, turn}} for the lines the user has set."""
+    """{block id: {small, turn, align}} for the lines the user has set."""
     with DB.reading() as run:
-        return {key: {"small": bool(small), "turn": turn} for key, small, turn in
-                run("SELECT block, small, turn FROM lettering WHERE file = ? AND language = ?", (file, lang))}
+        return {key: {"small": bool(small), "turn": turn, "align": align} for key, small, turn, align in
+                run("SELECT block, small, turn, align FROM lettering WHERE file = ? AND language = ?", (file, lang))}
 
 
 def set_lettering(file, lang, lines):
-    """{block id: {small, turn}, or None for the usual lettering}"""
+    """{block id: {small, turn, align}, or None for the usual lettering}"""
     with DB.writing() as run:
         run.many("DELETE FROM lettering WHERE file = ? AND language = ? AND block = ?", [(file, lang, k) for k in lines])
-        run.many("INSERT INTO lettering (file, language, block, small, turn) VALUES (?, ?, ?, ?, ?)",
-                 [(file, lang, k, int(v["small"]), v["turn"]) for k, v in lines.items() if v and (v["small"] or v["turn"])])
+        run.many("INSERT INTO lettering (file, language, block, small, turn, align) VALUES (?, ?, ?, ?, ?, ?)",
+                 [(file, lang, k, int(v["small"]), v["turn"], v.get("align", "")) for k, v in lines.items()
+                  if v and (v["small"] or v["turn"] or v.get("align"))])
 
 
 def load_lines(file, lang):
@@ -1439,16 +1566,8 @@ def translate_chapter(path, output, model, net, lang, redo=False, series=None):
     release(net)
 
     waiting = [(n, analysis[n]) for n in chapter.names if any(b["id"] not in translation for b in analysis[n])]
-    runs = parts(waiting)
     print(f"2/3 Translating into {name_of} with Claude Code ({model}): {sum(len(b) for _, b in waiting)} blocks", flush=True)
-    for i, run in enumerate(runs):
-        progress("translate", i, len(runs))
-        ids = [b["id"] for n in chapter.names[:chapter.names.index(run[0][0])] for b in analysis[n]]
-        before = [{"en": translation[k]["en"], "text": translation[k]["text"]}
-                  for k in ids if k in translation and not translation[k]["skip"]][-12:]
-        translation |= translate([b for _, blocks in run for b in blocks], before, glossary, chapter.path.stem, model)
-        save()
-        progress("translate", i + 1, len(runs))
+    translate_pages(chapter, analysis, translation, waiting, glossary, model, save)
     if translation and not glossary.data["terms"]:
         print("  learning names and terms from this chapter")
         glossary.learn(translation, chapter.path.stem, model)
@@ -1461,6 +1580,89 @@ def translate_chapter(path, output, model, net, lang, redo=False, series=None):
     print(f"Done: {changed} of {total} pages translated in {time.monotonic() - started:.0f} s -> {output}", flush=True)
     if tight:
         print(f"Did not fit, check by eye: {', '.join(tight)}")
+
+
+def translate_pages(chapter, analysis, translation, waiting, glossary, model, save):
+    """Translate the blocks of [(page, blocks)] into translation, in runs, saving after each one. The lines just before
+    a run, in reading order, go with it as context."""
+    runs = parts(waiting)
+    order = [b["id"] for n in chapter.names for b in analysis.get(n, [])]
+    for i, run in enumerate(runs):
+        progress("translate", i, len(runs))
+        ids = order[:order.index(run[0][1][0]["id"])]
+        before = [{"en": translation[k]["en"], "text": translation[k]["text"]}
+                  for k in ids if k in translation and not translation[k]["skip"]][-12:]
+        translation |= translate([b for _, blocks in run for b in blocks], before, glossary, chapter.path.stem, model)
+        save()
+        progress("translate", i + 1, len(runs))
+
+
+def overlap(a, b):
+    """Intersection over union of two boxes."""
+    w, h = max(0, min(a[2], b[2]) - max(a[0], b[0])), max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - w * h
+    return w * h / union if union > 0 else 0.0
+
+
+def renumber(chapter, fresh):
+    """Put a new reading of some pages ({page: blocks}) in place of the old one. A new block where an old one was (boxes
+    70% the same) takes over its lines, lettering choices and checks, in every language, with the English read now; what
+    the other old blocks had is dropped. Returns how many blocks kept their translation."""
+    file = chapter.path.stem
+    with DB.writing() as run:
+        old = {page: json.loads(blocks) for page, blocks in run("SELECT page, blocks FROM pages WHERE file = ?", (file,))
+               if page in fresh}
+        moved = {}
+        for name, blocks in fresh.items():
+            taken = set()
+            for score, before, now in sorted(((overlap(o["box"], n["box"]), o["id"], n["id"]) for o in old.get(name, [])
+                                              for n in blocks), reverse=True):
+                if score >= 0.7 and before not in moved and now not in taken:
+                    moved[before] = now
+                    taken.add(now)
+        gone = {b["id"] for blocks in old.values() for b in blocks}
+        english = {b["id"]: b["text"] for blocks in fresh.values() for b in blocks}
+        for table, columns in (("lines", ("language", "block", "position", "en", "text", "skip")),
+                               ("lettering", ("language", "block", "small", "turn", "align")),
+                               ("checks", ("language", "block", "kind", "text", "fine"))):
+            rows = [dict(zip(columns, row)) for row in run(f"SELECT {', '.join(columns)} FROM {table} WHERE file = ?", (file,))
+                    if row[1] in gone]
+            run.many(f"DELETE FROM {table} WHERE file = ? AND block = ?", sorted({(file, row["block"]) for row in rows}))
+            kept = [{**row, "block": moved[row["block"]], **({"en": english[moved[row["block"]]]} if table == "lines" else {})}
+                    for row in rows if row["block"] in moved]
+            run.many(f"INSERT INTO {table} (file, {', '.join(columns)}) VALUES (?, {', '.join('?' * len(columns))})",
+                     [(file, *(row[c] for c in columns)) for row in kept])
+        run.many("INSERT INTO pages (file, page, position, blocks) VALUES (?, ?, ?, ?) "
+                 "ON CONFLICT (file, page) DO UPDATE SET blocks = excluded.blocks",
+                 [(file, name, chapter.names.index(name), json.dumps(blocks, ensure_ascii=False)) for name, blocks in fresh.items()])
+    return len(moved)
+
+
+def read_again(path, output, names, model, net, lang, series=None):
+    """Read some pages of a finished file again, translate what is new on them, and letter them again. A block found
+    where one was keeps its translation (see renumber()): only the others cost a request."""
+    chapter = Chapter(path)
+    unknown = [n for n in names if n not in chapter.names]
+    if unknown or not output.is_file():
+        raise Stop(f"Unknown page: {', '.join(unknown)}" if unknown else "This file has not been translated yet.")
+    print(f"1/3 Reading {len(names)} page(s) again", flush=True)
+    fresh = analyse({n: chapter.page(n) for n in names}, chapter.keys, net("detector.onnx"), model)
+    release(net)
+    kept = renumber(chapter, fresh)
+    analysis, translation = chapter.analysis, chapter.translation(lang)
+    waiting = [(n, new) for n in chapter.names if (new := [b for b in analysis.get(n, []) if b["id"] not in translation])]
+    count = sum(len(b) for _, b in waiting)
+    print(f"2/3 {kept} block(s) keep their translation; translating {count} into {LANGUAGES[lang]['name']}", flush=True)
+    order = {b["id"]: i for i, b in enumerate(b for n in chapter.names for b in analysis.get(n, []))}
+
+    def save():  # in reading order, which "Translate again" takes as the lines around one
+        chapter.save(lang, {k: translation[k] for k in sorted(translation, key=lambda k: order.get(k, len(order)))})
+    if waiting:
+        translate_pages(chapter, analysis, translation, waiting, Glossary(series or chapter.series, lang), model, save)
+    save()
+    print("3/3 Lettering", flush=True)
+    redraw(path, output, names, net, lang)
+    print(f"Done: {len(names)} page(s) read again -> {output}", flush=True)
 
 
 def redraw(path, output, names, net, lang):
@@ -1544,6 +1746,8 @@ def main():
                         help="only letter a finished file again, with the saved translation, and find again what does not fit")
     parser.add_argument("--series", help="whose glossary to use (default: the series named in the file)")
     parser.add_argument("--pages", nargs="+", metavar="PAGE", help="only letter these pages again (one chapter)")
+    parser.add_argument("--read-again", action="store_true",
+                        help="with --pages: read them again; blocks found where they were keep their translation")
     args = parser.parse_args()
     chapters = []
     for path in args.cbz:  # a file, or a quoted pattern such as "Hell Mode/*Ch. 007[2-6]*.cbz"
@@ -1556,11 +1760,15 @@ def main():
     single = args.output and args.output.suffix.lower() == ".cbz"
     if len(chapters) > 1 and (single or args.pages):
         raise Stop("This works on a single chapter.")
+    if args.read_again and not args.pages:
+        raise Stop("Name the pages to read again with --pages.")
     net = functools.cache(session)  # load each model once for all chapters
     for cbz in chapters:
         print(f"== {cbz.name}", flush=True)
         output = args.output if single else (args.output or cbz.parent) / f"{cbz.stem} [{args.lang.upper()}].cbz"
-        if args.pages or args.redraw:
+        if args.read_again:
+            read_again(cbz, output, args.pages, args.model, net, args.lang, args.series)
+        elif args.pages or args.redraw:
             redraw(cbz, output, args.pages, net, args.lang)
         else:
             translate_chapter(cbz, output, args.model, net, args.lang, args.redo, args.series)

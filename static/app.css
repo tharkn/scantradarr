@@ -154,7 +154,7 @@ section > p.dim { margin-bottom: 10px; }
 .retry .btn { flex: none; }
 .retry .hint { margin-top: 4px; font-size: 12px; }
 .warning { margin-top: 6px; font-size: 13px; color: var(--orange); }
-.save { position: sticky; bottom: 0; padding: 10px 14px; background: var(--side); border-top: 1px solid var(--line); }
+.save { position: sticky; bottom: 0; display: grid; gap: 8px; padding: 10px 14px; background: var(--side); border-top: 1px solid var(--line); }
 .save .btn { width: 100%; }
 
 .warning .btn { margin-left: 8px; }

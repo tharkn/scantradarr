@@ -306,14 +306,18 @@ class Queue:
         with self.lock:
             return next((i for i in self.items if i["path"] == rel and i["state"] in ("waiting", "running")), None)
 
-    def add(self, rels, redo=False, automatic=False, redraw=False):
+    def add(self, rels, redo=False, automatic=False, redraw=False, pages=None):
+        """pages: only read these pages of a finished file again, and translate what is new on them."""
         with self.wake:
             for rel in rels:
                 if known := self.active(rel):
                     known["automatic"] = known.get("automatic", False) and automatic  # asked for by hand: it stays
+                    if pages and known.get("pages") and known["state"] == "waiting":
+                        known["pages"] = sorted(set(known["pages"]) | set(pages))
                     continue
                 self.items = [i for i in self.items if i["path"] != rel]
                 self.items.append({"id": uuid.uuid4().hex, "path": rel, "state": "waiting", "redo": redo, "automatic": automatic, "redraw": redraw,
+                                   "pages": pages or None,
                                    "language": language_of(Path(rel).parent.name),
                                    "stage": None, "done": 0, "total": 0, "message": "", "log": [], "linked": False,
                                    "started": None, "finished": None})
@@ -456,7 +460,8 @@ class Queue:
             raise RuntimeError(f"The translated folder {folder} can't be created ({error.strerror}). Check it in Settings.")
         redraw = item.get("redraw", False)
         command = COMMAND + [str(source), "-o", str(target), f"--series={source.parent.name}",
-                             "--lang", item["language"]] + (["--redo"] if item["redo"] else []) + (["--redraw"] if redraw else [])
+                             "--lang", item["language"]] + (["--redo"] if item["redo"] else []) + (["--redraw"] if redraw else []) \
+            + (["--read-again", "--pages", *item["pages"]] if item.get("pages") else [])
         with self.lock:
             if item not in self.items or self.closing:
                 return
@@ -494,7 +499,7 @@ class Queue:
                 last = item["log"][-1] if item["log"] else f"Stopped with code {code}."
                 if code == 0:
                     item.update(state="done", redo=False, finished=time.time())
-                    if not redraw:
+                    if not redraw and not item.get("pages"):
                         metrics.count("files_total", language=item["language"], result="linked" if item["linked"] else "translated")
                     if not item["linked"] and not redraw:  # neither costs anything
                         self.count_automatic(item)
@@ -691,7 +696,7 @@ def review(rel):
                 {"id": b["id"], "box": b["box"], "en": b["text"], "warning": odd.get(b["id"]), "glossary": b["id"] in off_glossary,
                  "text": translation.get(b["id"], {}).get("text", ""),
                  "skip": translation.get(b["id"], {}).get("skip", True),
-                 **options.get(b["id"], {"small": False, "turn": 0})} for b in analysis.get(name, [])]}
+                 **options.get(b["id"], {"small": False, "turn": 0, "align": ""})} for b in analysis.get(name, [])]}
                 for name in chapter.names]}
 
 
@@ -731,6 +736,8 @@ def correct(rel, page, lines):
             raise HTTPException(404, "This line does not exist any more. Reload the page.")
         if any(line.get("turn", 0) not in (0, 90, -90, T.STACKED) for line in lines.values()):
             raise HTTPException(422, "Choose a text direction from the list.")
+        if any(line.get("align", "") not in T.ALIGNMENTS for line in lines.values()):
+            raise HTTPException(422, "Choose an alignment from the list.")
         translation = chapter.translation(lang)
         before = json.loads(json.dumps(translation))
         for key, line in lines.items():
@@ -738,7 +745,8 @@ def correct(rel, page, lines):
             translation[key] = {"en": known[key]["text"], "text": text, "skip": bool(line.get("skip")) or not text}
         chapter.save(lang, translation)
         options = T.load_lettering(chapter.path.stem, lang)
-        T.set_lettering(chapter.path.stem, lang, {key: {"small": bool(line.get("small")), "turn": int(line.get("turn", 0))}
+        T.set_lettering(chapter.path.stem, lang, {key: {"small": bool(line.get("small")), "turn": int(line.get("turn", 0)),
+                                                        "align": line.get("align", "")}
                                                   for key, line in lines.items()})
         env = {**os.environ}
         if queue.process:
@@ -1220,13 +1228,36 @@ def get_queue():
 
 @app.post("/api/queue")
 def add_to_queue(paths: list[str] = Body(embed=True), redo: bool = Body(False, embed=True),
-                 redraw: bool = Body(False, embed=True)):
+                 redraw: bool = Body(False, embed=True), pages: list[str] | None = Body(None, embed=True)):
+    if pages:
+        if len(paths) != 1:
+            raise HTTPException(422, "Pages to read again belong to one file.")
+        return read_pages_again(paths[0], pages)
     for path in paths:
         original(path)
         if redraw and not translated(path).is_file():
             raise HTTPException(404, "This file has not been translated yet.")
     queue.add(paths, redo and not redraw, redraw=redraw)
     return queue.view()
+
+
+def read_pages_again(path, pages):
+    """Queue pages of a finished file to be read again: what is found where it was keeps its translation."""
+    names = T.Chapter(original(path)).names
+    if not translated(path).is_file():
+        raise HTTPException(404, "This file has not been translated yet.")
+    if not pages or any(page not in names for page in pages):
+        raise HTTPException(404, "This page does not exist. Reload the page.")
+    known = queue.active(path)
+    if known and not (known.get("pages") and known["state"] == "waiting"):
+        raise HTTPException(409, "This file is in the queue. Read the page again once it is done.")
+    queue.add([path], pages=pages)
+    return queue.view()
+
+
+@app.post("/api/review/read-again")
+def read_page_again(path: str = Body(), page: str = Body()):
+    return read_pages_again(path, [page])
 
 
 @app.post("/api/queue/resume")
