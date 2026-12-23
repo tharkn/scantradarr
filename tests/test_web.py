@@ -780,8 +780,8 @@ def test_letters_can_stand_one_under_the_other(load):
 
 def test_alignment_follows_the_original(load):
     T = load(SCANTRADARR_NO_LOGIN="1").T
-    def block(*lines, bubble=None):
-        return {"bubble": bubble, "lines": [list(line) for line in lines]}
+    def block(*lines, bubble=None, words=6):
+        return {"bubble": bubble, "lines": [list(line) for line in lines], "text": " ".join(["word"] * words * len(lines))}
     prose = block((100, 10, 900, 40), (102, 50, 898, 80), (101, 90, 500, 120))
     one_line = block((104, 200, 600, 230))
     centred = block((300, 300, 700, 330), (250, 340, 750, 370), (350, 380, 650, 410))
@@ -790,6 +790,8 @@ def test_alignment_follows_the_original(load):
         "a margin others share: left; full lines that end together too: justified; a bubble stays centred"
     ragged = block((100, 10, 700, 40), (102, 50, 880, 80), (101, 90, 500, 120))
     assert T.alignment(ragged, [ragged, one_line], 1000) == "left"
+    label = block((100, 10, 900, 40), (102, 50, 898, 80), (101, 90, 500, 120), words=2)
+    assert T.alignment(label, [label, one_line, prose], 1000) == "left", "a word or two a line is a label, not prose to justify"
 
 
 def test_a_box_of_prose_is_read_as_its_paragraphs(load):
@@ -807,6 +809,9 @@ def test_a_box_of_prose_is_read_as_its_paragraphs(load):
         "in a bubble, only a text in between splits it"
     tight = [line(10), line(45), line(80, 300)]
     assert T.paragraphs(tight, box, [], None) == [(box, tight)] and T.paragraphs([], box, [], None) == [(box, [])]
+    assert T.paragraphs(tight, box, [[300, 300, 500, 400]], None) == [([94, 4, 906, 116], tight)], \
+        "a box around another text shrinks to its own lines"
+    assert T.paragraphs(tight, box, [[300, 300, 500, 400]], [0, 0, 1000, 600]) == [(box, tight)], "not in a bubble"
 
 
 def test_prose_has_room_up_to_its_margin_and_the_next_text(load):
@@ -822,6 +827,10 @@ def test_prose_has_room_up_to_its_margin_and_the_next_text(load):
     assert T.column(low, blocks, 1000, 1500) == [100, 320, 690, 420], "never reaching a text beside it"
     bubbled = block([100, 100, 400, 140], (102, 105, 398, 135), bubble=[0, 0, 500, 200])
     assert T.column(bubbled, [bubbled, long], 1000, 1500) == [100, 100, 400, 140]
+    first = block([100, 100, 900, 260], (100, 105, 900, 135), (100, 145, 900, 175), (100, 185, 600, 215))
+    overlapping = block([100, 180, 900, 300], (100, 185, 900, 215), (100, 225, 500, 255))
+    assert T.column(first, [first, overlapping], 1000, 1500) == [100, 100, 900, 172], \
+        "a text the detector let start inside it: the column stops above it"
 
 
 def test_prose_is_lettered_flush_left_or_justified(load, monkeypatch):
@@ -844,10 +853,15 @@ def test_prose_is_lettered_flush_left_or_justified(load, monkeypatch):
         assert all(abs(band[0] - 40) <= 4 for band in bands), f"{align}: every line starts at the left edge"
         rights = [band[-1] for band in bands[:-1]]
         if align == "justify":
-            assert all(right >= 550 for right in rights) and bands[-1][-1] < 540, "full lines reach the right edge"
+            assert sum(right >= 550 for right in rights) * 2 >= len(rights) and bands[-1][-1] < 540, \
+                "full lines reach the right edge, but for one that would gape: flush left"
         else:
             assert min(rights) < 540, "flush left: a ragged right edge"
     assert T.typography("C'était quoi, ça ?! »", "fr").endswith("?!\u00a0»")
+    from PIL import ImageFont
+    font = ImageFont.truetype(str(T.FONT), 40)
+    assert T.justified("UNE ASSEZ LONGUE PHRASE", font, font.getlength("UNE ASSEZ LONGUE PHRASE") + 30)
+    assert not T.justified("FAIRE UNE", font, 600) and not T.justified("PLUSIEURS", font, 600)
 
 
 def test_a_page_is_read_again_keeping_what_was_where_it_was(client, done, tmp_path, monkeypatch):
@@ -885,6 +899,13 @@ def test_a_page_is_read_again_keeping_what_was_where_it_was(client, done, tmp_pa
         assert run("SELECT block, kind, fine FROM checks WHERE file = ? AND kind = 'glossary'", (stem,)) == [("001-1", "glossary", 1)], \
             "what was accepted stays accepted"
     assert [b["text"] for b in T.Chapter(chapter.path).analysis["001.jpg"]] == ["Hello, Hero!", "Two", "paragraphs"]
+
+
+def test_only_a_block_that_says_the_same_keeps_its_translation(load):
+    T = load(SCANTRADARR_NO_LOGIN="1").T
+    assert T.alike("Hello Hero", "Hello, Hero!") and T.alike("WITHOUT THESE RISKS", "WITH0UT THESE RISKS.")
+    assert not T.alike("92: BASASHI MUSASHI NIGHT EMPEROR COLOSSUS LYCAGON THE NIGHTSLAYER", "92: BASASHI MUSASHI"), \
+        "it read lines that are now their own blocks: its translation holds them too"
 
 
 def test_a_page_can_be_read_again_from_review(client, done):

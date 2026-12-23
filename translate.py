@@ -25,6 +25,7 @@ edits win. They apply to chapters translated afterwards (or again, with --redo).
 import argparse
 import contextlib
 import copy
+import difflib
 import functools
 import gc
 import glob
@@ -280,8 +281,9 @@ def ocr(page, box, bubble=None, others=()):
 def paragraphs(lines, box, others, bubble):
     """The lines of one detected box, split into [(box, lines)] where another text lies between two of them, or, outside
     a bubble, where they are a line's height apart: on a page of prose the detector can take in most of the page,
-    around the short paragraphs it found apart. A box without such a break comes back whole."""
-    if len(lines) < 2:
+    around the short paragraphs it found apart. A box without such a break comes back whole, unless, outside a bubble,
+    it takes in other texts: then it shrinks to its own lines."""
+    if not lines:
         return [(box, lines)]
     height = float(np.median([l[2][3] - l[2][1] for l in lines]))
     runs = [[lines[0]]]
@@ -293,12 +295,20 @@ def paragraphs(lines, box, others, bubble):
             runs.append([line])
         else:
             runs[-1].append(line)
-    if len(runs) == 1:
+    around = bubble is None and any(contained(o, box) >= 0.6 for o in others)
+    if len(runs) == 1 and not around:
         return [(box, lines)]
     pad = round(0.2 * height)
     return [([max(box[0], min(l[2][0] for l in run) - pad), max(box[1], min(l[2][1] for l in run) - pad),
               min(box[2], max(l[2][2] for l in run) + pad), min(box[3], max(l[2][3] for l in run) + pad)], run)
             for run in runs]
+
+
+def contained(inner, outer):
+    """How much of the box inner lies inside the box outer, from 0 to 1."""
+    w = max(0, min(inner[2], outer[2]) - max(inner[0], outer[0]))
+    h = max(0, min(inner[3], outer[3]) - max(inner[1], outer[1]))
+    return w * h / max(1, (inner[2] - inner[0]) * (inner[3] - inner[1]))
 
 
 def read_vision(crop):
@@ -1108,6 +1118,15 @@ def place(text, block, allowed, largest, smallest, face, scale=1):
     return smallest, lines, (x1 + x2) / 2, (y1 + y2) / 2 - step * len(lines) / 2, step, False
 
 
+def justified(line, font, width):
+    """Whether a line can be spread over the width: it has words to spread, and its gaps stay under four spaces.
+    Otherwise it is set flush left, as typesetters do."""
+    words = line.split(" ")
+    if len(words) < 2:
+        return False
+    return (width - sum(font.getlength(w) for w in words)) / (len(words) - 1) <= 4 * font.getlength(" ")
+
+
 def place_column(text, block, allowed, largest, smallest, face, scale=1, justify=False):
     """Like place(), but lines start at the left edge of the original text and wrap at its width, as prose is set.
     A line that ends a paragraph, not the last one, ends with \n: justified lettering doesn't stretch it."""
@@ -1120,7 +1139,7 @@ def place_column(text, block, allowed, largest, smallest, face, scale=1, justify
         lines, widths = [], []
         for part in text.split("\n"):
             mine = wrap(part, font, width + 0.5)
-            widths += [width if justify and line.count(" ") else font.getlength(line) for line in mine[:-1]]
+            widths += [width if justify and justified(line, font, width) else font.getlength(line) for line in mine[:-1]]
             widths.append(font.getlength(mine[-1]))
             lines += mine[:-1] + [mine[-1] + "\n"]
         lines[-1] = lines[-1][:-1]
@@ -1144,7 +1163,7 @@ PLACES = {"center": place, "left": place_column, "justify": functools.partial(pl
 def alignment(block, blocks, width):
     """How the original sets a text: left when its lines start at a margin that at least three lines outside bubbles
     share on this page, justify when its lines before the last also end together (a single one at a margin three
-    lines share); center otherwise."""
+    lines share) and hold words enough to be prose; center otherwise."""
     if block["bubble"] or not block["lines"]:
         return "center"
     free = [line for b in blocks if not b["bubble"] for line in b["lines"]]
@@ -1156,7 +1175,8 @@ def alignment(block, blocks, width):
         return "center"
     before_last = block["lines"][:-1]
     together = 2 if len(before_last) > 1 else 3
-    return "justify" if before_last and all(shared(line[2], 2, together) for line in before_last) else "left"
+    prose = len(block["text"].split()) >= 4 * len(block["lines"])
+    return "justify" if prose and before_last and all(shared(line[2], 2, together) for line in before_last) else "left"
 
 
 def column(block, blocks, width, height):
@@ -1171,9 +1191,10 @@ def column(block, blocks, width, height):
     others = [b["box"] for b in blocks if b is not block]
     right = max(line[2] for b in blocks if not b["bubble"] for line in b["lines"] if abs(line[0] - left) <= near)
     right = min([right, width] + [o[0] - near for o in others if o[0] >= x2 and o[1] < y2 and o[3] > y1])
-    bottom = min([y2 + 2 * line_height, height] + [o[1] - 0.25 * line_height for o in others
-                                                    if o[1] >= y2 - near and o[0] < right and o[2] > x1])
-    return [x1, y1, int(max(x2, right)), int(max(y2, bottom))]
+    first = min(line[3] for line in block["lines"])
+    below = [o[1] - 0.25 * line_height for o in others if o[1] >= first and o[0] < right and o[2] > x1]
+    bottom = min([max(y2, min([y2 + 2 * line_height, height] + below))] + below)  # one the detector let overlap: above it
+    return [x1, y1, int(max(x2, right)), int(max(first, bottom))]
 
 
 def layout_stacked(text, block, allowed, largest, lang, smallest=SMALLEST, face=FONT, scale=1):
@@ -1322,7 +1343,7 @@ def letter(page, blocks, translation, model, lang, options={}):
             y = top + (i + 0.5) * step
             if how["align"] == "center":
                 pen.text((cx, y), line, anchor="mm", **ink)
-            elif how["align"] == "left" or line.endswith("\n") or i == len(lines) - 1 or " " not in line:
+            elif how["align"] == "left" or line.endswith("\n") or i == len(lines) - 1 or not justified(line, font, how["width"]):
                 pen.text((cx, y), line.rstrip("\n"), anchor="lm", **ink)
             else:  # justified: the words spread over the whole width
                 words = line.split(" ")
@@ -1604,10 +1625,16 @@ def overlap(a, b):
     return w * h / union if union > 0 else 0.0
 
 
+def alike(a, b):
+    """Whether two readings of a text say much the same: OCR noise apart, no line taken in or left out."""
+    a, b = (re.sub(r"[\W_]+", "", t.lower()) for t in (a, b))
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.8
+
+
 def renumber(chapter, fresh):
     """Put a new reading of some pages ({page: blocks}) in place of the old one. A new block where an old one was (boxes
-    70% the same) takes over its lines, lettering choices and checks, in every language, with the English read now; what
-    the other old blocks had is dropped. Returns how many blocks kept their translation."""
+    70% the same) that says much the same takes over its lines, lettering choices and checks, in every language, with the
+    English read now; what the other old blocks had is dropped. Returns how many blocks kept their translation."""
     file = chapter.path.stem
     with DB.writing() as run:
         old = {page: json.loads(blocks) for page, blocks in run("SELECT page, blocks FROM pages WHERE file = ?", (file,))
@@ -1616,7 +1643,7 @@ def renumber(chapter, fresh):
         for name, blocks in fresh.items():
             taken = set()
             for score, before, now in sorted(((overlap(o["box"], n["box"]), o["id"], n["id"]) for o in old.get(name, [])
-                                              for n in blocks), reverse=True):
+                                              for n in blocks if alike(o["text"], n["text"])), reverse=True):
                 if score >= 0.7 and before not in moved and now not in taken:
                     moved[before] = now
                     taken.add(now)
