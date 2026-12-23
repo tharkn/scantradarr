@@ -32,4 +32,4 @@ The code of this project is under the MIT licence (`LICENSE`). What it uses keep
 
 Detector and LaMa models: Apache 2.0 ([ogkalu](https://huggingface.co/ogkalu)). Text mask model: from
 [manga-image-translator](https://github.com/zyddnys/manga-image-translator), GPL-3.0. Text reader: RapidOCR, Apache 2.0.
-Fonts: Comic Neue and Bangers, Open Font License (`fonts/`).
+Fonts: Comic Neue, Bangers and Roboto Condensed, Open Font License (`fonts/`).

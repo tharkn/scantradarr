@@ -67,8 +67,10 @@ CONFIG = Path(os.environ.get("SCANTRADARR_CONFIG") or DATA / "config.yaml")
 DB = db.Database(DATA, CONFIG)
 FONT = HERE / "fonts" / "ComicNeue-Bold.ttf"
 LOUD = HERE / "fonts" / "Bangers-Regular.ttf"  # shouts and skill names
+BOOK = HERE / "fonts" / "RobotoCondensed-Regular.ttf"  # text the original sets in small letters: prose, game windows
 SMALLEST, ALLOWED_SMALLEST = 13, 8  # px; the second only for lines the user wants smaller
 LETTER_SIZE = 0.92  # largest lettering, as a multiple of the height of the original's lines
+BOOK_SIZE = 0.85  # the same in small letters, whose lines reach above and below the capitals
 AIR = 0.11          # white kept around the text, as a part of the bubble's shorter side
 THIN_MARGIN = 11    # px across; what a line too long for that gets instead
 BASE_SIDE = 1150    # px: the width of the pages the sizes in px are for; larger scans get them in proportion
@@ -1097,7 +1099,7 @@ def place(text, block, allowed, largest, smallest, face, scale=1):
     # as many tries on a large scan as on a small one, the smallest size always among them
     for size in [*range(largest, smallest, -max(1, round(scale))), smallest]:
         font = ImageFont.truetype(str(face), size)
-        step = size * 1.08
+        step = size * leading(face)
         longest = max(font.getlength(word) for word in words)
         tried = set()
         for width in np.linspace(longest, max(longest, span), 14):
@@ -1114,7 +1116,7 @@ def place(text, block, allowed, largest, smallest, face, scale=1):
     # Nothing fits: smallest size over the original text area.
     font = ImageFont.truetype(str(face), smallest)
     lines = wrap(text, font, max(x2 - x1, max(font.getlength(word) for word in words)) + 0.5)
-    step = smallest * 1.08
+    step = smallest * leading(face)
     return smallest, lines, (x1 + x2) / 2, (y1 + y2) / 2 - step * len(lines) / 2, step, False
 
 
@@ -1147,14 +1149,14 @@ def place_column(text, block, allowed, largest, smallest, face, scale=1, justify
 
     for size in [*range(largest, smallest, -max(1, round(scale))), smallest]:
         font = ImageFont.truetype(str(face), size)
-        step = size * 1.08
+        step = size * leading(face)
         lines, widths = column(font)
         if max(widths) > width + 1:
             continue  # a word longer than the column
         for top in tops:
             if all(fits(x1, top + i * step, x1 + lw, top + (i + 1) * step) for i, lw in enumerate(widths)):
                 return size, lines, x1, top, step, True
-    return smallest, column(ImageFont.truetype(str(face), smallest))[0], x1, y1, smallest * 1.08, False
+    return smallest, column(ImageFont.truetype(str(face), smallest))[0], x1, y1, smallest * leading(face), False
 
 
 PLACES = {"center": place, "left": place_column, "justify": functools.partial(place_column, justify=True)}
@@ -1189,7 +1191,9 @@ def column(block, blocks, width, height):
     left, near = min(line[0] for line in block["lines"]), 0.01 * width
     line_height = float(np.median([line[3] - line[1] for line in block["lines"]]))
     others = [b["box"] for b in blocks if b is not block]
-    right = max(line[2] for b in blocks if not b["bubble"] for line in b["lines"] if abs(line[0] - left) <= near)
+    margin = [line for b in blocks if not b["bubble"] for line in b["lines"] if abs(line[0] - left) <= near]
+    x1 = min(x1, min(line[0] for line in margin))  # paragraphs of a column start together, as the original's
+    right = max(line[2] for line in margin)
     right = min([right, width] + [o[0] - near for o in others if o[0] >= x2 and o[1] < y2 and o[3] > y1])
     first = min(line[3] for line in block["lines"])
     below = [o[1] - 0.25 * line_height for o in others if o[1] >= first and o[0] < right and o[2] > x1]
@@ -1215,9 +1219,21 @@ def layout_stacked(text, block, allowed, largest, lang, smallest=SMALLEST, face=
     return smallest, letters, (x1 + x2) / 2, (y1 + y2) / 2 - step * len(letters) / 2, step, False
 
 
-def typography(text, lang):
-    """Capitals, and spacing that never splits a line badly."""
-    text = re.sub(r"[ \u202f\u00a0]+", " ", text).replace("...", "…").strip().upper()
+def leading(face):
+    """From one line to the next, as a multiple of the size: small letters need room for what hangs below them."""
+    return 1.25 if face == BOOK else 1.08
+
+
+def book(text):
+    """Whether the original sets a text in small letters, as books and game windows do, not in capitals."""
+    letters = [c for c in text if c.isalpha()]
+    return len(letters) >= 4 and sum(c.islower() for c in letters) >= len(letters) / 2
+
+
+def typography(text, lang, capitals=True):
+    """Capitals unless the original has small letters, and spacing that never splits a line badly."""
+    text = re.sub(r"[ \u202f\u00a0]+", " ", text).replace("...", "…").strip()
+    text = text.upper() if capitals else re.sub(r"(?<=\w)'(?=\w)", "’", text)  # a book's apostrophe
     text = re.sub(r"(?<=\d) (?=\d{3}\b)", NBSP, text)             # 1 000
     text = re.sub(r"(?<=\d) (?=%)", NBSP, text)
     text = re.sub(r"… ?(?=[!?])", "…", text)
@@ -1241,12 +1257,13 @@ def lettering(block, allowed, turn, text, lang, usual, small, scale=1, align="ce
                  # the short side of a line is the height of its letters, whichever way the original reads
                  "lines": [[0, 0, 0, min(x2 - x1, y2 - y1)] for x1, y1, x2, y2 in block["lines"]]}
     heights = [l[3] - l[1] for l in block["lines"]] or [24]
-    largest = int(np.clip(np.median(heights) * LETTER_SIZE, 16 * scale, 54 * scale))
+    small_letters = turn != STACKED and block.get("book", book(block["text"]))
+    largest = int(np.clip(np.median(heights) * (BOOK_SIZE if small_letters else LETTER_SIZE), 16 * scale, 54 * scale))
     smallest, allowed_smallest = round(SMALLEST * scale), round(ALLOWED_SMALLEST * scale)
     if turn == STACKED:
         align = "center"
-    face = LOUD if align == "center" and is_loud(block["text"], block["lines"], usual) else FONT  # never in prose
-    text = typography(text, lang)
+    face = BOOK if small_letters else LOUD if align == "center" and is_loud(block["text"], block["lines"], usual) else FONT
+    text = typography(text, lang, capitals=not small_letters)
     fit = layout_stacked if turn == STACKED else functools.partial(layout, align=align)
     fitted = fit(text, block, allowed, largest, lang, smallest, face, scale)
     if face == LOUD and fitted[0] < 24 * scale:  # too dense to read that small
@@ -1273,7 +1290,10 @@ def letter(page, blocks, translation, model, lang, options={}):
         return None, []
     page = page.copy()
     original, art, probability = page.copy(), np.zeros(page.shape[:2], np.uint8), None
-    for block in todo:
+    whole = book(" ".join(b["text"] for b in blocks))
+    for block in todo:  # a word or two follows its page: "Yes?" in a book
+        letters = sum(c.isalpha() for c in block["text"])
+        block["book"] = book(block["text"]) if letters >= 4 else whole
         colour, flat = background(original, block["box"], block["lines"])
         block["colour"], block["flat"] = colour, flat
         mask = None

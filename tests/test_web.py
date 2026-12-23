@@ -864,6 +864,36 @@ def test_prose_is_lettered_flush_left_or_justified(load, monkeypatch):
     assert not T.justified("FAIRE UNE", font, 600) and not T.justified("PLUSIEURS", font, 600)
 
 
+def test_text_the_original_sets_in_small_letters_keeps_them(load, monkeypatch):
+    import numpy as np
+    T = load(SCANTRADARR_NO_LOGIN="1").T
+    assert T.book("Pencil Knight fled out of the battle arena.") and T.book("Attack +5000")
+    assert not T.book("WHERE IS THE HERO?") and not T.book("Yes") and not T.book("O7/20 (SUN) LEVELS? wulle")
+    assert T.typography("C'est l'arène", "fr", capitals=False) == "C’est l’arène" and T.typography("c'est", "fr") == "C'EST"
+    monkeypatch.setattr(T, "text_probability", lambda *_: None)
+    monkeypatch.setattr(T, "letters_on_art", lambda *_: None)
+    faces, cases = [], []
+    real = T.lettering
+
+    def spy(block, allowed, turn, text, *rest, **options):
+        how, fitted = real(block, allowed, turn, text, *rest, **options)
+        faces.append(how["face"].name)
+        cases.append("".join(fitted[1]))
+        return how, fitted
+    monkeypatch.setattr(T, "lettering", spy)
+    page = np.full((400, 600, 3), 255, np.uint8)
+    prose = {"id": "1", "box": [40, 40, 560, 200], "bubble": None, "text": "Pencil Knight fled out of the battle arena.",
+             "lines": [[40, 40, 560, 70]]}
+    short = {"id": "2", "box": [40, 250, 200, 290], "bubble": None, "text": "Yes?", "lines": [[40, 250, 120, 280]]}
+    words = {"1": {"text": "Pencil Knight s'enfuit de l'arène.", "skip": False}, "2": {"text": "Oui ?", "skip": False}}
+    T.letter(page, [prose, short], words, None, "fr")
+    assert faces == ["RobotoCondensed-Regular.ttf"] * 2, "a book's face, also for a word that follows its page"
+    assert "s’enfuit" in cases[0] and cases[1].startswith("Oui")
+    faces.clear()
+    T.letter(page, [{**prose, "text": "WHERE IS THE HERO?"}], {"1": {"text": "Où est le héros ?", "skip": False}}, None, "fr")
+    assert faces == ["ComicNeue-Bold.ttf"]
+
+
 def test_a_page_is_read_again_keeping_what_was_where_it_was(client, done, tmp_path, monkeypatch):
     T, stem = client.web.T, "A - Ch. 0001"
     chapter = T.Chapter(tmp_path / "lib" / done)
