@@ -768,6 +768,11 @@ def test_letters_can_stand_one_under_the_other(load):
         columns = np.flatnonzero(letter.any(axis=0))
         assert len(letter) > columns[-1] - columns[0], "upright: taller than wide"
     assert np.ptp(np.where(dark)[0]) > 3 * np.ptp(np.where(dark)[1])
+    space = np.ones((500, 200), np.uint8)
+    def stacked(text):
+        return T.layout_stacked(T.typography(text, "fr"), block, space, 30, "fr")[1]
+    assert stacked("Li li ??!?!") == ["L", "I", "", "L", "I", "??!?!"], "marks that follow each other share a line"
+    assert stacked("Euh... !") == ["E", "U", "H", "…!"] and stacked("« Ah, oh »") == ["«", "A", "H", ",", "", "O", "H", "»"]
 
 
 def test_a_line_can_be_asked_again(client, done, monkeypatch):

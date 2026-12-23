@@ -1073,8 +1073,10 @@ def place(text, block, allowed, largest, smallest, face, scale=1):
 
 
 def layout_stacked(text, block, allowed, largest, lang, smallest=SMALLEST, face=FONT, scale=1):
-    """Like layout(), but one letter per line, each upright; a space leaves a line empty."""
-    letters = [c if c != " " else "" for c in re.sub(r"\s+", " ", re.sub(f"[{NBSP}\u202f]", "", text)).strip()]
+    """Like layout(), but one letter per line, each upright; marks that follow each other, like ?!, share a line;
+    a space leaves a line empty."""
+    text = re.sub(f"[{NBSP}\u202f]", "", text).strip()
+    letters = ["" if part.isspace() else part for part in re.findall(r"[^\w\s]+|\w|\s+", text)]
     x1, y1, x2, y2 = block["box"]
     fits, spots = room(allowed), centres(block["box"], scale)
     for size in [*range(largest, smallest, -max(1, round(scale))), smallest]:
