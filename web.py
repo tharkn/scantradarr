@@ -49,7 +49,7 @@ import metrics
 import translate as T
 
 HERE = Path(__file__).resolve().parent
-RELEASE = "0.11.0"  # shown in the sidebar; release.yml refuses a tag that says something else
+RELEASE = "0.11.1"  # shown in the sidebar; release.yml refuses a tag that says something else
 CONFIG = T.CONFIG
 try:
     saved, own = config.load(CONFIG)
