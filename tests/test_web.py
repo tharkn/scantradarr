@@ -663,6 +663,7 @@ def test_smaller_lettering_is_a_choice_per_line(client, done):
     save(False, -90)
     assert not line()["small"] and line()["turn"] == -90
     assert save(False, 45).status_code == 422 and line()["turn"] == -90
+    assert save(False, client.web.T.STACKED).status_code == 200 and line()["turn"] == client.web.T.STACKED
     save(False)
     assert client.web.T.load_lettering("A - Ch. 0001", "fr") == {}
 
@@ -747,6 +748,26 @@ def test_a_line_can_be_turned(load):
         assert not tight and np.array_equal(np.asarray(image), np.rot90(np.asarray(there), turn // 90))
         dark = np.asarray(image.convert("L")) < 128
         assert np.ptp(np.where(dark)[0]) > 2 * np.ptp(np.where(dark)[1]), "written vertically"
+
+
+def test_letters_can_stand_one_under_the_other(load):
+    import numpy as np
+    T = load(SCANTRADARR_NO_LOGIN="1").T
+    page = np.full((500, 200, 3), 255, np.uint8)
+    block = {"id": "1", "box": [80, 80, 120, 420], "bubble": [50, 40, 150, 460], "text": "HI", "lines": [[88, 80, 112, 420]]}
+    image, tight = T.letter(page, [block], {"1": {"text": "Li li", "skip": False}}, None, "fr", {"1": {"turn": T.STACKED}})
+    dark = np.asarray(image.convert("L")) < 128
+    rows = dark.any(axis=1)
+    starts = np.flatnonzero(rows[1:] & ~rows[:-1]) + 1
+    ends = np.flatnonzero(rows[:-1] & ~rows[1:]) + 1
+    letters = [dark[a:b] for a, b in zip(starts, ends)]
+    assert not tight and len(letters) == 4, "L, I, L, I from top to bottom"
+    gaps = starts[1:] - ends[:-1]
+    assert gaps[1] > gaps[0] + 10 and gaps[1] > gaps[2] + 10, "the space between the words leaves a line empty"
+    for letter in letters:
+        columns = np.flatnonzero(letter.any(axis=0))
+        assert len(letter) > columns[-1] - columns[0], "upright: taller than wide"
+    assert np.ptp(np.where(dark)[0]) > 3 * np.ptp(np.where(dark)[1])
 
 
 def test_a_line_can_be_asked_again(client, done, monkeypatch):

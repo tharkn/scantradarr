@@ -547,7 +547,7 @@ async function reviewScreen(path, number, asked) {
     list.replaceChildren(...page.lines.map((line) => {
       const text = h("textarea", { id: `text-${line.id}`, rows: 1, lang: data.language }), keep = h("input", { type: "checkbox", id: `skip-${line.id}` });
       const small = h("input", { type: "checkbox", id: `small-${line.id}` });
-      const turn = h("select", { id: `turn-${line.id}` }, [[0, "Horizontal"], [90, "Vertical, reads upwards"], [-90, "Vertical, reads downwards"]].map(([value, name]) => h("option", { value: String(value) }, name)));
+      const turn = h("select", { id: `turn-${line.id}` }, [[0, "Horizontal"], [90, "Vertical, reads upwards"], [-90, "Vertical, reads downwards"], [1, "Letters one under the other"]].map(([value, name]) => h("option", { value: String(value) }, name)));
       text.value = line.text; keep.checked = line.skip; small.checked = line.small; turn.value = String(line.turn);
       const row = h("div.line", { "data-line": line.id, onfocusin: () => on !== line.id && choose(line.id, "list") },
         h("label", { for: text.id }, line.en), text,

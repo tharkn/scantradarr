@@ -729,8 +729,8 @@ def correct(rel, page, lines):
         known = {b["id"]: b for b in chapter.analysis.get(page, [])}
         if not lines or any(key not in known for key in lines):
             raise HTTPException(404, "This line does not exist any more. Reload the page.")
-        if any(line.get("turn", 0) not in (0, 90, -90) for line in lines.values()):
-            raise HTTPException(422, "Text can be turned by a quarter, one way or the other.")
+        if any(line.get("turn", 0) not in (0, 90, -90, T.STACKED) for line in lines.values()):
+            raise HTTPException(422, "Choose a text direction from the list.")
         translation = chapter.translation(lang)
         before = json.loads(json.dumps(translation))
         for key, line in lines.items():

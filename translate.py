@@ -75,6 +75,7 @@ PAGE_RATIO = 1.42   # a page is about this many times as tall as it is wide; a s
 LAMA_PIXELS = 1_000_000  # largest window LaMa erases at once: about 1 GB of memory
 IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".avif"}
 NBSP = "\u00a0"
+STACKED = 1  # a turn that is no turn: upright letters one under the other, read from top to bottom
 PLAN_LIMIT = 75  # exit code: the Claude plan is used up for now, run again later
 
 
@@ -1019,9 +1020,8 @@ def is_loud(text, lines, usual):
             or ("!" in text and height > 1.35 * usual))
 
 
-def place(text, block, allowed, largest, smallest, face, scale=1):
-    words = [shown(word) for word in re.split(r"[ \n]|(?<=[\x00\x01])", text)]
-    x1, y1, x2, y2 = block["box"]
+def room(allowed):
+    """fits(x1, y1, x2, y2): whether a rectangle is all allowed space."""
     total = cv2.integral(allowed)
     h, w = allowed.shape
 
@@ -1031,12 +1031,22 @@ def place(text, block, allowed, largest, smallest, face, scale=1):
             return False
         inside = total[d, c] - total[b, c] - total[d, a] + total[b, a]
         return inside >= 0.995 * (c - a) * (d - b)
+    return fits
 
-    # Try the original spot first, then nudge towards wherever there is room.
+
+def centres(box, scale):
+    """Where to centre the lettering: the original spot first, then nudged towards wherever there is room."""
+    x1, y1, x2, y2 = box
     reach_x, reach_y = max(12 * scale, (x2 - x1) * 0.25), max(12 * scale, (y2 - y1) * 0.25)
-    centres = sorted(((x1 + x2) / 2 + i * reach_x / 3, (y1 + y2) / 2 + j * reach_y / 3)
-                     for i in range(-3, 4) for j in range(-3, 4))
-    centres.sort(key=lambda c: abs(c[0] - (x1 + x2) / 2) + abs(c[1] - (y1 + y2) / 2))
+    spots = sorted(((x1 + x2) / 2 + i * reach_x / 3, (y1 + y2) / 2 + j * reach_y / 3)
+                   for i in range(-3, 4) for j in range(-3, 4))
+    return sorted(spots, key=lambda c: abs(c[0] - (x1 + x2) / 2) + abs(c[1] - (y1 + y2) / 2))
+
+
+def place(text, block, allowed, largest, smallest, face, scale=1):
+    words = [shown(word) for word in re.split(r"[ \n]|(?<=[\x00\x01])", text)]
+    x1, y1, x2, y2 = block["box"]
+    fits, spots = room(allowed), centres(block["box"], scale)
     span = max(x2 - x1, (block["bubble"] or block["box"])[2] - (block["bubble"] or block["box"])[0])
     # as many tries on a large scan as on a small one, the smallest size always among them
     for size in [*range(largest, smallest, -max(1, round(scale))), smallest]:
@@ -1050,7 +1060,7 @@ def place(text, block, allowed, largest, smallest, face, scale=1):
                 continue
             tried.add(tuple(lines))
             widths = [font.getlength(line) for line in lines]
-            for cx, cy in centres:
+            for cx, cy in spots:
                 top = cy - step * len(lines) / 2
                 if all(fits(cx - lw / 2, top + i * step, cx + lw / 2, top + (i + 1) * step)
                        for i, lw in enumerate(widths)):
@@ -1060,6 +1070,22 @@ def place(text, block, allowed, largest, smallest, face, scale=1):
     lines = wrap(text, font, max(x2 - x1, max(font.getlength(word) for word in words)) + 0.5)
     step = smallest * 1.08
     return smallest, lines, (x1 + x2) / 2, (y1 + y2) / 2 - step * len(lines) / 2, step, False
+
+
+def layout_stacked(text, block, allowed, largest, lang, smallest=SMALLEST, face=FONT, scale=1):
+    """Like layout(), but one letter per line, each upright; a space leaves a line empty."""
+    letters = [c if c != " " else "" for c in re.sub(r"\s+", " ", re.sub(f"[{NBSP}\u202f]", "", text)).strip()]
+    x1, y1, x2, y2 = block["box"]
+    fits, spots = room(allowed), centres(block["box"], scale)
+    for size in [*range(largest, smallest, -max(1, round(scale))), smallest]:
+        font, step = ImageFont.truetype(str(face), size), size * 0.95  # capitals stack closer than lines of text
+        widths = [font.getlength(c) for c in letters]
+        for cx, cy in spots:
+            top = cy - step * len(letters) / 2
+            if all(fits(cx - lw / 2, top + i * step, cx + lw / 2, top + (i + 1) * step) for i, lw in enumerate(widths)):
+                return size, letters, cx, top, step, True
+    step = smallest * 0.95
+    return smallest, letters, (x1 + x2) / 2, (y1 + y2) / 2 - step * len(letters) / 2, step, False
 
 
 def typography(text, lang):
@@ -1077,7 +1103,9 @@ def typography(text, lang):
 
 def lettering(block, allowed, turn, text, lang, usual, small, scale=1):
     """How to letter one line in the space it has: ({face, allowed}, layout). Sizes in px are multiplied by scale."""
-    if turn:  # lay the line out on a turned copy of the page, then turn the lettering back
+    if turn == STACKED:
+        block = {**block, "lines": [[0, 0, 0, min(x2 - x1, y2 - y1)] for x1, y1, x2, y2 in block["lines"]]}
+    elif turn:  # lay the line out on a turned copy of the page, then turn the lettering back
         height, width = allowed.shape
         allowed = np.ascontiguousarray(np.rot90(allowed, -turn // 90))
         block = {**block, "box": turned(block["box"], turn, width, height),
@@ -1089,13 +1117,14 @@ def lettering(block, allowed, turn, text, lang, usual, small, scale=1):
     smallest, allowed_smallest = round(SMALLEST * scale), round(ALLOWED_SMALLEST * scale)
     face = LOUD if is_loud(block["text"], block["lines"], usual) else FONT
     text = typography(text, lang)
-    fitted = layout(text, block, allowed, largest, lang, smallest, face, scale)
+    fit = layout_stacked if turn == STACKED else layout
+    fitted = fit(text, block, allowed, largest, lang, smallest, face, scale)
     if face == LOUD and fitted[0] < 24 * scale:  # too dense to read that small
         face = FONT
-        fitted = layout(text, block, allowed, largest, lang, smallest, FONT, scale)
+        fitted = fit(text, block, allowed, largest, lang, smallest, FONT, scale)
     if small:  # a fifth smaller than usual, or for a line too long, as small as it needs
         largest = max(allowed_smallest, int(fitted[0] * 0.8)) if fitted[-1] else smallest
-        fitted = layout(text, block, allowed, largest, lang, allowed_smallest, face, scale)
+        fitted = fit(text, block, allowed, largest, lang, allowed_smallest, face, scale)
     return {"face": face, "allowed": allowed}, fitted
 
 
@@ -1154,7 +1183,8 @@ def letter(page, blocks, translation, model, lang, options={}):
         bx1, by1, bx2, by2 = block["bubble"] or block["box"]
         roomy = max(thin, int(2 * AIR * min(bx2 - bx1, by2 - by1)) | 1)
         mine = options.get(block["id"], {})
-        turn = mine.get("turn", 0)  # 90: reads from bottom to top, -90: from top to bottom
+        turn = mine.get("turn", 0)  # 90: reads from bottom to top, -90: from top to bottom, or STACKED
+        rotation = 0 if turn == STACKED else turn
         # white around the text first; if the line does not fit like that, as close to the outline as before
         for margin in (roomy, thin):
             how, fitted = lettering(block, free_space(page, block, block["colour"], others, margin), turn,
@@ -1168,13 +1198,13 @@ def letter(page, blocks, translation, model, lang, options={}):
         dark = block["colour"].mean() < 128
         fill, edge = ("white", "black") if dark else ("black", "white")
         stroke = 0 if block["flat"] and ok else max(2, size // 9)
-        layer = Image.new("RGBA", (allowed.shape[1], allowed.shape[0])) if turn else None
-        pen = ImageDraw.Draw(layer) if turn else draw
+        layer = Image.new("RGBA", (allowed.shape[1], allowed.shape[0])) if rotation else None
+        pen = ImageDraw.Draw(layer) if rotation else draw
         for i, line in enumerate(lines):
             pen.text((cx, top + (i + 0.5) * step), line, font=font, fill=fill, anchor="mm",
                      stroke_width=stroke, stroke_fill=edge)
-        if turn:
-            layer = layer.rotate(turn, expand=True)
+        if rotation:
+            layer = layer.rotate(rotation, expand=True)
             image.paste(layer, (0, 0), layer)
     return image, tight
 
